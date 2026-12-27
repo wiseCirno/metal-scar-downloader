@@ -45,7 +45,7 @@ jobs:
             bundles: --bundles msi
             format: windows
           - name: macOS Apple Silicon
-            os: macos-15
+            os: macos-26
             target: aarch64-apple-darwin
             config: src/tauri.conf.json
             bundles: --bundles dmg
