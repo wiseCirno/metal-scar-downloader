@@ -8,8 +8,13 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(test))]
+use std::time::Instant;
 use tauri::AppHandle;
+// Advance the test clock instead of backdating challenges past VM boot.
+#[cfg(test)]
+use tokio::time::Instant;
 
 mod auth;
 mod qr_login;

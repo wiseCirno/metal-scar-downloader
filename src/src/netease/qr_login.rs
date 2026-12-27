@@ -232,8 +232,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cancelled_expired_and_replaced_attempts_reject_late_authorization() {
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_expired_and_replaced_attempts_reject_late_authorization() {
         let dir = super::super::session_tests::private_tempdir();
         let mut state = attempt(2);
         state.discard_qr(1);
@@ -242,7 +242,8 @@ mod tests {
                 .accept_qr_check(dir.path(), 1, reply(803, "MUSIC_U=late"))
                 .is_err()
         );
-        state.current_qr(2).unwrap().created -= QR_TTL;
+        assert!(state.current_qr(2).is_ok());
+        tokio::time::advance(QR_TTL).await;
         assert!(
             state
                 .accept_qr_check(dir.path(), 2, reply(803, "MUSIC_U=late"))

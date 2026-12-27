@@ -520,11 +520,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mobile_page_works_without_the_server_qr_and_expires_with_the_challenge() {
+    #[tokio::test(start_paused = true)]
+    async fn mobile_page_works_without_the_server_qr_and_expires_with_the_challenge() {
         let url = "https://st.music.163.com/encrypt-pages?params=%7B%22a%22%3A%22test%22%7D&verifyType=2&verifyId=4&verifyToken=fixture%2Bonly";
         let body = json!({"code":-462,"data":{"verifyToken":"fixture+only","url":url}});
-        let mut challenge = Verification::from_response(&body, "").unwrap();
+        let challenge = Verification::from_response(&body, "").unwrap();
         assert!(challenge.has_page() && !challenge.has_qr());
         assert_eq!(challenge.page.as_ref().unwrap().as_str(), url);
         let image = challenge.mobile_code().unwrap();
@@ -534,8 +534,8 @@ mod tests {
                 && row.bytes().all(|b| matches!(b, b'0' | b'1')))
         );
         assert!(!serde_json::to_string(&image).unwrap().contains("fixture"));
-        assert!(image.expires_in_ms > 0 && image.expires_in_ms <= 600_000);
-        challenge.created -= PENDING_TTL;
+        assert_eq!(image.expires_in_ms, PENDING_TTL.as_millis() as u64);
+        tokio::time::advance(PENDING_TTL).await;
         assert_eq!(
             challenge.mobile_code().err().unwrap().code,
             "NETEASE_VERIFY_EXPIRED"

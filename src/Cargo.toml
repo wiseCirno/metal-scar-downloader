@@ -31,6 +31,9 @@ tempfile = "3"
 qrcodegen = "1.8.0"
 sha2 = "0.10"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation", "Win32_Security_Authorization", "Win32_Security_Cryptography",

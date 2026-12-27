@@ -491,8 +491,8 @@ fn failed_or_incomplete_login_cannot_overwrite_existing_credentials() {
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
 }
 
-#[test]
-fn cookie_attributes_deletions_and_challenge_scope() {
+#[tokio::test(start_paused = true)]
+async fn cookie_attributes_deletions_and_challenge_scope() {
     let cookie = merge_set_cookies(
         "a=old; b=old; c=old; d=old",
         [
@@ -506,7 +506,7 @@ fn cookie_attributes_deletions_and_challenge_scope() {
         .map(str::to_string),
     );
     assert_eq!(cookie, "d=padded==");
-    let mut pending = PendingLogin {
+    let pending = PendingLogin {
         phone: "123456".into(),
         countrycode: "86".into(),
         created: Instant::now(),
@@ -515,7 +515,9 @@ fn cookie_attributes_deletions_and_challenge_scope() {
     assert!(pending.matches("123456", "86"));
     assert!(!pending.matches("123456", "1"));
     assert!(!pending.matches("654321", "86"));
-    pending.created -= PENDING_TTL;
+    tokio::time::advance(PENDING_TTL - Duration::from_millis(1)).await;
+    assert!(pending.matches("123456", "86"));
+    tokio::time::advance(Duration::from_millis(1)).await;
     assert!(!pending.matches("123456", "86"));
 }
 
