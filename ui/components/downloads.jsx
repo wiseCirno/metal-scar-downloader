@@ -7,11 +7,11 @@ import { cn } from "@/utils/cn"
 import { useI18n } from "@/utils/i18n"
 import { isPendingDownload, useAppStore } from "@/utils/store"
 
-const qualityKeys = {
-  hires: "qualityHires",
-  lossless: "qualityLossless",
-  exhigh: "qualityExhigh",
-  standard: "qualityStandard",
+const qualityShortKeys = {
+  hires: "qualityHiresShort",
+  lossless: "qualityLosslessShort",
+  exhigh: "qualityExhighShort",
+  standard: "qualityStandardShort",
 }
 const stateKeys = {
   queued: "taskQueued",
@@ -120,7 +120,7 @@ function DownloadRow({ id }) {
           <span className="text-[11px] text-secondary tabular-nums shrink-0">{Math.round(item.progress)}%</span>
           {item.quality && (
             <span className="text-[11px] text-secondary shrink-0">
-              {t(qualityKeys[item.quality] || "audioQuality")}
+              {t(qualityShortKeys[item.quality] || "audioQuality")}
             </span>
           )}
         </div>
@@ -139,7 +139,7 @@ function DownloadRow({ id }) {
           title={t("cancelTask")}
           disabled={item.state === "cancelling"}
           onClick={() => cancel(id)}
-          className="flex-center size-7 shrink-0 hover:bg-red-400/10 text-secondary hover:text-red-400 disabled:opacity-30 cursor-pointer"
+          className="flex-center size-7 shrink-0 border border-red-400/50 bg-red-400/5 text-red-300 hover:border-red-400 hover:bg-red-400/15 hover:text-red-200 disabled:opacity-30 cursor-pointer"
         >
           <X className="size-4" />
         </button>
@@ -186,7 +186,7 @@ export function DownloadPanel() {
               type="button"
               aria-label={t("close")}
               onClick={() => setOpen(false)}
-              className="p-2 text-secondary hover:text-primary cursor-pointer"
+              className="flex-center size-9 shrink-0 border border-white/45 text-white hover:border-white hover:bg-white/10 cursor-pointer"
             >
               <X className="size-5" />
             </button>

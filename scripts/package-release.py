@@ -58,7 +58,8 @@ def check_runtime(target):
             response.seek(0)
             result = json.loads(response.read())
         expected = json.loads((ROOT / "runtime/netease-api/package.json")
-                              .read_text(encoding="utf-8"))["dependencies"]["@neteasecloudmusicapienhanced/api"]
+                              .read_text(encoding="utf-8"))["dependencies"]["NeteaseCloudMusicApi"]
+        assert (runtime / "lib/api.cjs").is_file() and not (runtime / "node_modules").exists()
         assert result.get("id") == 1 and result.get("body", {}).get("code") == 200, result
         assert result["body"]["version"] == expected, result
     print(f"Embedded runtime health passed: {target}, API {expected}")
@@ -66,7 +67,7 @@ def check_runtime(target):
 
 def package(target, kind, output):
     value = version()
-    release = ROOT / "src/target" / target / "release"
+    release = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "src/target")) / target / "release"
     output.mkdir(parents=True, exist_ok=True)
     platforms = {
         "x86_64-pc-windows-msvc": ("windows", "x64"),
@@ -79,23 +80,28 @@ def package(target, kind, output):
     assets = []
     if kind == "windows":
         source = release / "metal-scar-downloader.exe"
-        assert source.stat().st_size > 50_000_000, "Embedded runtime missing"
+        payload = (ROOT / "src/resources/netease-runtime.bin").read_bytes()
+        assert payload and payload in source.read_bytes(), "Current embedded runtime missing"
         destination = output / f"{stem}.zip"
         with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.write(source, "铁痕电台下载器.exe")
         with zipfile.ZipFile(destination) as archive:
             assert archive.testzip() is None
         assets.append(destination)
+        # WiX may leave installers from previous releases in a local build tree.
+        formats = [("msi", f"*_{value}_{arch}_*.msi")]
     else:
         formats = [("dmg", "*.dmg")] if kind == "macos" else [("appimage", "*.AppImage"), ("deb", "*.deb"), ("rpm", "*.rpm")]
-        for folder, pattern in formats:
-            matches = list((release / "bundle" / folder).glob(pattern))
-            assert len(matches) == 1, f"Expected one {pattern} in {release / 'bundle' / folder}, got {matches}"
-            source = matches[0]
-            assert source.stat().st_size > 50_000_000, f"Package unexpectedly small: {source}"
-            destination = output / f"{stem}{source.suffix}"
-            shutil.copy2(source, destination)
-            assets.append(destination)
+    for folder, pattern in formats:
+        matches = list((release / "bundle" / folder).glob(pattern))
+        assert len(matches) == 1, f"Expected one {pattern} in {release / 'bundle' / folder}, got {matches}"
+        source = matches[0]
+        assert source.stat().st_size > (ROOT / "src/resources/netease-runtime.bin").stat().st_size, (
+            f"Package smaller than embedded runtime: {source}"
+        )
+        destination = output / f"{stem}{source.suffix}"
+        shutil.copy2(source, destination)
+        assets.append(destination)
     for path in assets:
         print(f"Release asset: {path.name} ({path.stat().st_size} bytes)")
 

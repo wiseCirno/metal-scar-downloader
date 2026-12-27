@@ -27,8 +27,12 @@
 
 在 [Release](https://github.com/wiseCirno/metal-scar-downloader/releases/latest) 頁面下載最新版本
 
-Windows 可攜版解壓縮後可以直接執行執行檔，但需要 WebView2
-執行階段，啟動時若提示缺少元件，可在 [這裡](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2) 下載安裝
+Windows x64 提供兩種版本，擇一使用即可。
+
+- **MSI 安裝版**　按兩下 `.msi`，依照安裝精靈的指示完成安裝。發行者為 `wiseCirno`。
+- **ZIP 可攜版**　將 `.zip` 解壓縮到本機可寫入的資料夾，執行 `铁痕电台下载器.exe`。
+
+兩種版本共用目前 Windows 使用者的設定、登入狀態與本機曲庫。若提示缺少 WebView2，請安裝 [WebView2 執行階段](https://developer.microsoft.com/zh-tw/microsoft-edge/webview2)。
 
 macOS 開啟後將應用程式拖入「應用程式」即可。首次開啟若提示開發者未經驗證，可在「系統設定 → 隱私權與安全性」中允許開啟
 
@@ -37,6 +41,16 @@ Linux 提供 x64 AppImage、deb 和 rpm，AppImage 加上執行權限後即可�
 ## 設定
 
 下載歌曲前，在設定中選擇下載路徑、登入網易雲音樂帳號，並安裝 FFmpeg 工具
+
+登入後，工作階段會儲存在應用程式資料目錄的 `netease/session.json`。Windows 使用目前使用者的 DPAPI 加密，macOS 和 Linux 僅允許目前使用者讀寫。請勿分享此檔案。
+
+未登入時，「設定 → 網易雲音樂帳號」預設顯示登入 QR 碼。用已登入的網易雲音樂 App「掃一掃」掃碼，並在手機上確認。電腦會自動檢查結果。登入碼失效時點「更新 QR 碼」。也可選擇「簡訊登入」。
+
+若網易雲回傳 `-462`，掃碼狀態檢查會暫停。點「在應用程式內驗證」依指示手動完成驗證。若頁面只要求開啟用戶端，請點「用手機開啟驗證頁」，用手機相機掃描驗證 QR 碼。完成後回到電腦，掃碼登入點「繼續檢查登入」，簡訊登入點「已完成驗證，重試登入」。
+
+登入失敗時，設定頁會顯示失敗步驟、介面和網易雲回傳碼（如有）。若需要安全驗證，請依照頁面指示完成後重試。如需回報問題，請點選「複製診斷資訊」。請勿分享驗證碼、驗證連結、QR 碼或工作階段檔案。
+
+無法驗證登入狀態時，可在設定中重試或登出。登出時會先清除本機憑證，若網易雲未確認遠端登出，介面會另行提示。
 
 Windows 支援一鍵下載安裝 FFmpeg
 
@@ -133,7 +147,7 @@ Emby, Jellyfin 就只辨識 `;` 分隔，所以預設選項就是這個了
 
 [nuthx/siren-downloader](https://github.com/nuthx/siren-downloader)
 
-[NeteaseCloudMusicApiEnhanced](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced)
+[NeteaseCloudMusicApi](https://www.npmjs.com/package/NeteaseCloudMusicApi)
 
 ### 基礎框架
 
@@ -156,6 +170,7 @@ Emby, Jellyfin 就只辨識 `;` 分隔，所以預設選項就是這個了
 ```sh
 pnpm install --frozen-lockfile
 pnpm run build
+node --test scripts/netease-api.test.cjs
 cargo test --manifest-path src/Cargo.toml --lib
 pnpm exec tauri build --config src/tauri.conf.json
 ```
@@ -166,23 +181,23 @@ pnpm exec tauri build --config src/tauri.conf.json
 升級網易雲音樂 API 相依套件時，更新獨立清單和鎖定檔：
 
 ```sh
-npm install --prefix runtime/netease-api --save-exact @neteasecloudmusicapienhanced/api@<version> --ignore-scripts
+npm install --prefix runtime/netease-api --save-exact NeteaseCloudMusicApi@4.34.1 --ignore-scripts
 ```
 
 之後執行 `pnpm run build` 或 `pnpm dev`，即可依新版本準備執行資源
 
 ### 自動建置與發行
 
-提交至 `main`、向 `main` 發起 PR，或在 Actions 頁面手動執行 Build，都會產生 Windows x64、macOS Apple Silicon 和 Linux
+提交至 `main`、向 `main` 發起 PR，或在 Actions 頁面手動執行 Build，都會產生 Windows x64（MSI、ZIP）、macOS Apple Silicon 和 Linux
 x64（AppImage、deb、rpm）安裝套件。測試套件可在對應 Actions 執行頁面的 Artifacts 中下載
 
 正式發行時，先統一 `package.json`、`src/Cargo.toml` 和 `src/Cargo.lock` 中本應用程式的版本，再推送對應標籤，例如目前版本使用
-`v0.1.2`。標籤必須與應用程式版本一致；所有平台建置及檢查通過後，會自動建立 GitHub Release 並上傳安裝套件和統一的
+`v0.1.3`。標籤必須與應用程式版本一致；所有平台建置及檢查通過後，會自動建立 GitHub Release 並上傳安裝套件和統一的
 `SHA256SUMS.txt` 檢查碼檔案
 
 ```sh
-git tag v0.1.2
-git push origin v0.1.2
+git tag v0.1.3
+git push origin v0.1.3
 ```
 
 建置指令碼與 `runtime/netease-api` 中的相依套件清單、鎖定檔均需提交至 Git，產生的相依套件和執行資源由 CI 自動準備

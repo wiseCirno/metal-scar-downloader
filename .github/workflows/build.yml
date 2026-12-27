@@ -42,7 +42,7 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             config: src/tauri.conf.json
-            bundles: --no-bundle
+            bundles: --bundles msi
             format: windows
           - name: macOS Apple Silicon
             os: macos-15
@@ -96,14 +96,20 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Build desktop packages
         run: pnpm exec tauri build --config ${{ matrix.config }} --target ${{ matrix.target }} ${{ matrix.bundles }}
+      - name: Check bundled NetEase endpoint and session contracts
+        run: node --test scripts/netease-api.test.cjs
       - name: Run Rust tests
         run: cargo test --locked --manifest-path src/Cargo.toml --target ${{ matrix.target }} --lib
       - name: Test embedded runtime extraction and worker
         run: cargo test --locked --manifest-path src/Cargo.toml --target ${{ matrix.target }} --lib bundled_worker_health_offline -- --ignored
       - name: Check embedded runtime on runner
         run: python scripts/package-release.py --check-runtime --target ${{ matrix.target }}
-      - name: Package release assets and checksums
+      - name: Package release assets
         run: python scripts/package-release.py --target ${{ matrix.target }} --format ${{ matrix.format }}
+      - name: Verify Windows installer metadata
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/check-windows-msi.ps1 -Path 'release-assets/metal-scar-downloader_${{ needs.version.outputs.version }}_windows_x64.msi'
       - name: Upload packages
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -120,6 +126,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8.0.2
         with:
           path: release-assets
@@ -128,15 +137,24 @@ jobs:
         shell: bash
         run: |
           cd release-assets
-          sha256sum *.zip *.dmg *.AppImage *.deb *.rpm > SHA256SUMS.txt
+          sha256sum *.msi *.zip *.dmg *.AppImage *.deb *.rpm > SHA256SUMS.txt
+      - name: Look for release notes for this version
+        id: notes
+        run: |
+          notes=".github/releases/${{ needs.version.outputs.version }}.md"
+          if [[ -s "$notes" ]]; then
+            echo "path=$notes" >> "$GITHUB_OUTPUT"
+          fi
       - name: Publish all platform packages
         uses: softprops/action-gh-release@v3.0.4
         with:
           tag_name: ${{ github.ref_name }}
           name: v${{ needs.version.outputs.version }}
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.path }}
+          generate_release_notes: ${{ steps.notes.outputs.path == '' }}
           fail_on_unmatched_files: true
           files: |
+            release-assets/*.msi
             release-assets/*.zip
             release-assets/*.dmg
             release-assets/*.AppImage

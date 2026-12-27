@@ -607,6 +607,10 @@ where
                         "NETEASE_FILE_IO",
                         "NETEASE_REQUEST",
                         "NETEASE_STORAGE",
+                        "NETEASE_PERMISSION",
+                        "NETEASE_NETWORK",
+                        "NETEASE_SESSION",
+                        "NETEASE_RISK_CONTROL",
                     ]
                     .iter()
                     .any(|code| message.contains(code))
@@ -1132,7 +1136,7 @@ pub async fn download_music(
             auth = crate::netease::auth_status(app) => Some(auth),
         };
         if let Some(auth) = auth {
-            anyhow::ensure!(auth?.logged_in, "请先登录网易云音乐账号");
+            anyhow::ensure!(auth?.logged_in, "NETEASE_AUTH_REQUIRED");
             absolute_ffmpeg(&crate::ffmpeg::get_ffmpeg_path(app)?)
         } else {
             Ok(PathBuf::new())
@@ -1637,6 +1641,10 @@ mod tests {
             "NETEASE_FILE_IO",
             "NETEASE_API_UNAVAILABLE",
             "NETEASE_STORAGE",
+            "NETEASE_PERMISSION",
+            "NETEASE_SESSION",
+            "NETEASE_NETWORK",
+            "NETEASE_RISK_CONTROL",
         ] {
             attempted.clear();
             let result: Result<((), String)> = first_available_quality("hires", |level, api| {

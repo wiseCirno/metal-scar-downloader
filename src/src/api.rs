@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::time::Duration;
-use tauri::AppHandle;
 
 const DEFAULT_ARTIST_ID: &str = "122546004";
 const PAGE_SIZE: u64 = 100;
@@ -45,8 +44,8 @@ fn song_id(item: &Value) -> Option<String> {
         .then_some(value)
 }
 
-pub async fn fetch_all_songs(
-    app: &AppHandle,
+pub(crate) async fn fetch_all_songs(
+    catalog: &crate::netease::Catalog<'_>,
     artist_id: &str,
 ) -> Result<Vec<crate::models::SongDetail>> {
     let artist_id = validate_artist_id(if artist_id.trim().is_empty() {
@@ -57,28 +56,31 @@ pub async fn fetch_all_songs(
     let mut songs = Vec::new();
     let mut seen = HashSet::new();
 
+    let mut offset = 0;
     for page_index in 0..MAX_PAGES {
-        let offset = page_index
-            .checked_mul(PAGE_SIZE)
-            .context("网易云目录分页偏移溢出")?;
-        let page = crate::netease::fetch_artist_songs(app, artist_id, offset, PAGE_SIZE)
+        let page = catalog
+            .artist_songs(artist_id, offset, PAGE_SIZE)
             .await
             .with_context(|| format!("读取网易云歌手歌曲失败（页 {}）", page_index + 1))?;
-        if page.is_empty() {
+        let page_len = page.songs.len();
+        if page_len == 0 {
+            anyhow::ensure!(page.more != Some(true), "NETEASE_CATALOG_REJECTED");
             break;
         }
-        let page_len = page.len();
-        for item in page {
+        let previous_len = songs.len();
+        for item in page.songs {
             let Some(id) = song_id(&item) else { continue };
-            if seen.insert(id) {
-                if let Some(song) = crate::models::SongDetail::from_netease_api(&item) {
-                    songs.push(song);
-                }
+            if let Some(song) = crate::models::SongDetail::from_netease_api(&item)
+                && seen.insert(id)
+            {
+                songs.push(song);
             }
         }
-        if page_len < PAGE_SIZE as usize {
+        anyhow::ensure!(songs.len() > previous_len, "NETEASE_CATALOG_REJECTED");
+        if !page.more.unwrap_or(page_len >= PAGE_SIZE as usize) {
             break;
         }
+        offset += page_len as u64;
         anyhow::ensure!(
             page_index + 1 < MAX_PAGES,
             "网易云歌手歌曲超过安全分页上限；未更新本地缓存"

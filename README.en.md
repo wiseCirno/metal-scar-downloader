@@ -29,9 +29,13 @@
 
 Download the latest version from the [Release](https://github.com/wiseCirno/metal-scar-downloader/releases/latest) page.
 
-On Windows, extract the portable package and run the executable. The WebView2 runtime is required; if the application
-reports a missing component at startup, download and install
-it [here](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2).
+On Windows x64, choose one of the two packages.
+
+- **MSI installer** — Open the `.msi` file and follow the setup wizard. The publisher is `wiseCirno`.
+- **Portable ZIP** — Extract the `.zip` to a writable local folder and run `铁痕电台下载器.exe`.
+
+Both packages share settings, sign-in state, and the local catalog for the current Windows user.
+If WebView2 is missing, install the [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2).
 
 On macOS, open the package and drag the app to Applications. If macOS reports that the developer cannot be verified when
 you first open it, allow it to open in System Settings → Privacy & Security.
@@ -43,6 +47,18 @@ and choose the package appropriate for your distribution.
 
 Before downloading songs, choose a download folder in Settings, sign in to your NetEase Cloud Music account, and install
 FFmpeg.
+
+After sign-in, the app saves the session in `netease/session.json` under the app data folder. Windows encrypts it
+with the current user's DPAPI key. macOS and Linux restrict file access to the current user. Keep this file private.
+
+When signed out, open **Settings → NetEase Cloud Music account** to see the sign-in QR code. Scan the sign-in code with the NetEase Cloud Music app and confirm on your phone. The desktop app checks the result automatically. Choose **New QR code** if it expires. **SMS sign-in** is also available.
+
+If NetEase returns `-462`, polling pauses. Choose **Verify in app** and complete the security check manually. If the page only prompts you to launch NetEase, choose **Verify on phone** and scan the verification code with your phone camera. Return to **Resume sign-in check** for QR or **Verified, retry sign-in** for SMS.
+
+If sign-in fails, Settings shows the step, endpoint and any NetEase response code. Complete any requested security check before retrying. Use **Copy diagnostics** to report an issue. Keep SMS codes, verification links, QR codes and session files private.
+
+If the app cannot verify your session, you can retry or sign out in Settings. Signing out clears local credentials
+first. The app warns you if NetEase cannot confirm server-side sign-out.
 
 On Windows, FFmpeg can be downloaded and installed with one click.
 
@@ -165,7 +181,7 @@ After changing the separator, download the relevant songs again to update their 
 
 [nuthx/siren-downloader](https://github.com/nuthx/siren-downloader)
 
-[NeteaseCloudMusicApiEnhanced](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced)
+[NeteaseCloudMusicApi](https://www.npmjs.com/package/NeteaseCloudMusicApi)
 
 ### Underlying Frameworks
 
@@ -190,6 +206,7 @@ the [Tauri system dependencies](https://v2.tauri.app/start/prerequisites/), and 
 ```sh
 pnpm install --frozen-lockfile
 pnpm run build
+node --test scripts/netease-api.test.cjs
 cargo test --manifest-path src/Cargo.toml --lib
 pnpm exec tauri build --config src/tauri.conf.json
 ```
@@ -201,7 +218,7 @@ desktop app, extracted to the application data directory on first use, and reuse
 To upgrade the NetEase Cloud Music API dependency, update its separate manifest and lockfile:
 
 ```sh
-npm install --prefix runtime/netease-api --save-exact @neteasecloudmusicapienhanced/api@<version> --ignore-scripts
+npm install --prefix runtime/netease-api --save-exact NeteaseCloudMusicApi@4.34.1 --ignore-scripts
 ```
 
 Then run `pnpm run build` or `pnpm dev` to prepare the runtime resources for the new version.
@@ -209,17 +226,17 @@ Then run `pnpm run build` or `pnpm dev` to prepare the runtime resources for the
 ### Automated Builds and Releases
 
 Pushing to `main`, opening a pull request targeting `main`, or manually running Build from the Actions page generates
-packages for Windows x64, macOS Apple Silicon, and Linux x64 (AppImage, deb, and rpm). Test packages can be downloaded
+packages for Windows x64 (MSI and ZIP), macOS Apple Silicon, and Linux x64 (AppImage, deb, and rpm). Test packages can be downloaded
 from Artifacts on the corresponding Actions run page.
 
 For an official release, first synchronize the application's version in `package.json`, `src/Cargo.toml`, and
-`src/Cargo.lock`, then push the corresponding tag—for example, `v0.1.2` for the current version. The tag must match the
+`src/Cargo.lock`, then push the corresponding tag—for example, `v0.1.3` for the current version. The tag must match the
 application version. Once all platform builds and checks pass, a GitHub Release is created automatically with the
 packages and a combined `SHA256SUMS.txt` checksum file.
 
 ```sh
-git tag v0.1.2
-git push origin v0.1.2
+git tag v0.1.3
+git push origin v0.1.3
 ```
 
 Commit the build scripts, along with the dependency manifest and lockfile in `runtime/netease-api`, to Git. CI prepares

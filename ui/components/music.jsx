@@ -7,6 +7,13 @@ import { cn } from "@/utils/cn"
 import { useI18n } from "@/utils/i18n"
 import { useAppStore } from "@/utils/store"
 
+const qualityShortKeys = {
+  hires: "qualityHiresShort",
+  lossless: "qualityLosslessShort",
+  exhigh: "qualityExhighShort",
+  standard: "qualityStandardShort",
+}
+
 function isNeteaseMusicUrl(value) {
   try {
     const url = new URL(value)
@@ -59,15 +66,7 @@ export const MusicItem = memo(function MusicItem({ song, showCover, selected, on
         </span>
         {song.download && song.downloaded_quality && (
           <span className="text-xs text-lime-400">
-            {t(
-              {
-                standard: "qualityStandard",
-                higher: "qualityHigher",
-                exhigh: "qualityExhigh",
-                lossless: "qualityLossless",
-                hires: "qualityHires",
-              }[song.downloaded_quality] || "audioQuality",
-            )}
+            {t(qualityShortKeys[song.downloaded_quality] || "audioQuality")}
           </span>
         )}
         <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-secondary">

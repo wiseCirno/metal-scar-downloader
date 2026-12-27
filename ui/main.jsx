@@ -9,13 +9,11 @@ import { AppWindow, MainContent } from "@/components/window"
 import { AboutPage } from "@/pages/about"
 import { HomePage } from "@/pages/home"
 import { SettingsPage } from "@/pages/settings"
-import { initConfig } from "@/utils/config"
 import { I18nProvider, useI18n } from "@/utils/i18n"
 import { useAppStore } from "@/utils/store"
 
 async function bootstrap() {
   try {
-    await initConfig()
     await useAppStore.getState().initAppData()
   } catch (error) {
     console.error(error)

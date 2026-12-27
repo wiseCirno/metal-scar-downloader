@@ -93,7 +93,7 @@ fn number(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
-fn publish_date(value: &Value) -> Option<String> {
+pub(crate) fn publish_date(value: &Value) -> Option<String> {
     let ms = number(value).and_then(|n| i64::try_from(n).ok())?;
     if ms <= 0 {
         return None;

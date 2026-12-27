@@ -1,17 +1,33 @@
+use crate::node_api::NodeResponse;
 use anyhow::{Context, Result, anyhow, bail, ensure};
+#[cfg(windows)]
+use dpapi::secure_directory;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Manager};
+use std::time::{Duration, Instant};
+use tauri::AppHandle;
+
+mod auth;
+mod qr_login;
+use auth::Verification;
+pub use auth::{
+    AuthResult, AuthStage, MobileCode, VerificationStatus, close_verification, mobile_verification,
+    open_verification, verification_qr, verification_status, verify_in_app,
+};
+pub use qr_login::{QrCodeInfo, QrStatus, cancel_qr, check_qr, start_qr};
+#[cfg(windows)]
+mod dpapi;
+#[cfg(test)]
+mod session_tests;
 
 const MAX_SESSION_BYTES: u64 = 64 * 1024;
+const PENDING_TTL: Duration = Duration::from_secs(600);
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct AuthStatus {
     pub logged_in: bool,
     pub nickname: String,
@@ -43,110 +59,166 @@ impl DownloadApi {
             "NETEASE_QUALITY_UNSUPPORTED"
         );
         Ok(match self {
-            Self::V1 => json!({"id":song_id,"level":level,"cookie":cookie}),
+            Self::V1 => json!({"id":song_id,"level":level,"cookie":cookie,"randomCNIP":true}),
             Self::Legacy => {
                 let bitrate = match level {
                     "standard" => 128000,
                     "exhigh" => 320000,
                     _ => 999000,
                 };
-                json!({"id":song_id,"br":bitrate,"cookie":cookie})
+                json!({"id":song_id,"br":bitrate,"cookie":cookie,"randomCNIP":true})
             }
         })
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Session {
     cookie: String,
     #[serde(default)]
     nickname: String,
-    #[serde(default)]
-    phone: String,
+    #[serde(skip)]
+    needs_migration: bool,
 }
 
-fn storage_dir(app: &AppHandle) -> Result<PathBuf> {
-    let app_data = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| anyhow!("NETEASE_STORAGE"))?;
-    fs::create_dir_all(&app_data).map_err(|_| anyhow!("NETEASE_STORAGE"))?;
-    let app_data_meta = fs::symlink_metadata(&app_data).map_err(|_| anyhow!("NETEASE_STORAGE"))?;
+// A pending SMS challenge belongs to one number and never needs to survive a restart.
+struct PendingLogin {
+    phone: String,
+    countrycode: String,
+    created: Instant,
+    cookie: String,
+}
+
+impl PendingLogin {
+    fn matches(&self, phone: &str, countrycode: &str) -> bool {
+        self.created.elapsed() < PENDING_TTL
+            && self.phone == phone
+            && self.countrycode == countrycode
+    }
+}
+
+#[derive(Default)]
+struct AuthState {
+    sms: Option<PendingLogin>,
+    qr: Option<qr_login::PendingQr>,
+    verification: Option<Verification>,
+}
+
+impl AuthState {
+    fn login_cookie(&self, phone: &str, countrycode: &str) -> AuthResult<String> {
+        match self.sms.as_ref() {
+            Some(p) if p.matches(phone, countrycode) => Ok(p.cookie.clone()),
+            Some(p) if p.created.elapsed() >= PENDING_TTL => {
+                Err(AuthStage::Input.error("NETEASE_CAPTCHA_EXPIRED"))
+            }
+            Some(_) => Err(AuthStage::Input.error("NETEASE_SMS_MISMATCH")),
+            None => Ok(String::new()),
+        }
+    }
+}
+
+static SESSION_REQUEST: tokio::sync::Mutex<AuthState> = tokio::sync::Mutex::const_new(AuthState {
+    sms: None,
+    qr: None,
+    verification: None,
+});
+
+fn storage_error(error: std::io::Error) -> anyhow::Error {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => anyhow!("NETEASE_PERMISSION"),
+        _ => anyhow!("NETEASE_STORAGE"),
+    }
+}
+
+pub(crate) fn storage_dir(app: &AppHandle) -> Result<PathBuf> {
+    let app_data = crate::config::app_data_dir(app).map_err(|_| anyhow!("NETEASE_STORAGE"))?;
+    fs::create_dir_all(&app_data).map_err(storage_error)?;
+    let app_data_meta = fs::symlink_metadata(&app_data).map_err(storage_error)?;
     ensure!(
         !is_link_or_reparse(&app_data_meta) && app_data_meta.is_dir(),
         "NETEASE_STORAGE"
     );
-    let canonical_base = app_data
-        .canonicalize()
-        .map_err(|_| anyhow!("NETEASE_STORAGE"))?;
+    let canonical_base = app_data.canonicalize().map_err(storage_error)?;
     let dir = app_data.join("netease");
     match fs::create_dir(&dir) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => bail!("NETEASE_STORAGE"),
+        Err(error) => return Err(storage_error(error)),
     }
-    let metadata = fs::symlink_metadata(&dir).map_err(|_| anyhow!("NETEASE_STORAGE"))?;
+    let metadata = fs::symlink_metadata(&dir).map_err(storage_error)?;
     ensure!(
         !is_link_or_reparse(&metadata) && metadata.is_dir(),
         "NETEASE_STORAGE"
     );
-    let canonical = dir.canonicalize().map_err(|_| anyhow!("NETEASE_STORAGE"))?;
+    let canonical = dir.canonicalize().map_err(storage_error)?;
     ensure!(canonical.starts_with(&canonical_base), "NETEASE_STORAGE");
     Ok(canonical)
 }
 
 #[cfg(unix)]
-fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
 #[cfg(windows)]
-fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
 }
 
 #[cfg(not(any(unix, windows)))]
-fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
-}
-
-fn session_path(app: &AppHandle) -> Result<PathBuf> {
-    Ok(storage_dir(app)?.join("session.json"))
-}
-
-fn pending_path(app: &AppHandle) -> Result<PathBuf> {
-    Ok(storage_dir(app)?.join("pending.json"))
 }
 
 fn read_private_session(path: &Path) -> Result<Option<Session>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => bail!("NETEASE_STORAGE"),
+        Err(error) => return Err(storage_error(error)),
     };
     ensure!(
         metadata.is_file() && !is_link_or_reparse(&metadata),
         "NETEASE_STORAGE"
     );
     ensure!(metadata.len() <= MAX_SESSION_BYTES, "NETEASE_STORAGE");
-    let text = fs::read_to_string(path).map_err(|_| anyhow!("NETEASE_STORAGE"))?;
-    let session: Session = serde_json::from_str(&text).map_err(|_| anyhow!("NETEASE_STORAGE"))?;
-    if session.cookie.trim().is_empty() {
-        return Ok(None);
+    let bytes = fs::read(path).map_err(storage_error)?;
+    #[cfg(windows)]
+    let (bytes, legacy) = {
+        let value: Value =
+            serde_json::from_slice(&bytes).map_err(|_| anyhow!("NETEASE_STORAGE"))?;
+        if let Some(ciphertext) = value.get("dpapi").and_then(Value::as_str) {
+            (
+                dpapi::unprotect(
+                    &hex::decode(ciphertext).map_err(|_| anyhow!("NETEASE_STORAGE"))?,
+                )?,
+                false,
+            )
+        } else {
+            (bytes, true) // Legacy plain JSON. Migrate after successful verification.
+        }
+    };
+    let mut session: Session =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow!("NETEASE_STORAGE"))?;
+    let sanitized = merge_set_cookies(&session.cookie, std::iter::empty());
+    session.needs_migration = sanitized != session.cookie;
+    #[cfg(windows)]
+    {
+        session.needs_migration |= legacy;
     }
+    session.cookie = sanitized;
+    ensure!(has_login_cookie(&session.cookie), "NETEASE_SESSION");
     Ok(Some(session))
 }
 
-fn read_session(app: &AppHandle) -> Result<Option<Session>> {
-    let dir = storage_dir(app)?;
-    secure_directory(&dir)?;
+fn read_session(dir: &Path) -> Result<Option<Session>> {
+    secure_directory(dir)?;
     read_private_session(&dir.join("session.json"))
 }
 
 fn write_private_session(path: &Path, session: &Session) -> Result<()> {
     let dir = path.parent().context("NETEASE_STORAGE")?;
-    fs::create_dir_all(dir).map_err(|_| anyhow!("NETEASE_STORAGE"))?;
+    fs::create_dir_all(dir).map_err(storage_error)?;
     secure_directory(dir)?;
     if let Ok(metadata) = fs::symlink_metadata(path) {
         ensure!(
@@ -157,8 +229,11 @@ fn write_private_session(path: &Path, session: &Session) -> Result<()> {
     let mut nonce = [0_u8; 16];
     getrandom::getrandom(&mut nonce).map_err(|_| anyhow!("NETEASE_STORAGE"))?;
     let temp = dir.join(format!("session-{}.tmp", hex::encode(nonce)));
-    let _cleanup = TempCleanup(temp.clone());
     let bytes = serde_json::to_vec(session).map_err(|_| anyhow!("NETEASE_STORAGE"))?;
+    #[cfg(windows)]
+    let bytes = serde_json::to_vec(&json!({"dpapi": hex::encode(dpapi::protect(&bytes)?)}))
+        .map_err(|_| anyhow!("NETEASE_STORAGE"))?;
+    ensure!(bytes.len() as u64 <= MAX_SESSION_BYTES, "NETEASE_STORAGE");
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -166,22 +241,19 @@ fn write_private_session(path: &Path, session: &Session) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options
-        .open(&temp)
-        .map_err(|_| anyhow!("NETEASE_STORAGE"))?;
+    let file = options.open(&temp).map_err(storage_error)?;
+    let _cleanup = TempCleanup(temp.clone());
+    let mut file = file;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|_| anyhow!("NETEASE_STORAGE"))?;
+            .map_err(storage_error)?;
     }
-    file.write_all(&bytes)
-        .map_err(|_| anyhow!("NETEASE_STORAGE"))?;
-    file.sync_all().map_err(|_| anyhow!("NETEASE_STORAGE"))?;
+    file.write_all(&bytes).map_err(storage_error)?;
+    file.sync_all().map_err(storage_error)?;
     drop(file);
-    #[cfg(windows)]
-    secure_directory(dir)?;
-    fs::rename(&temp, path).map_err(|_| anyhow!("NETEASE_STORAGE"))?;
+    fs::rename(&temp, path).map_err(storage_error)?;
     Ok(())
 }
 
@@ -193,70 +265,32 @@ impl Drop for TempCleanup {
     }
 }
 
-fn save_session(app: &AppHandle, session: &Session) -> Result<()> {
-    write_private_session(&session_path(app)?, session)
-}
-
-fn refresh_session_cookies(
-    app: &AppHandle,
-    session: &Session,
-    values: impl Iterator<Item = String>,
-) -> Result<String> {
-    let mut cookie = merge_set_cookies(&session.cookie, values);
-    if !cookie_map(&cookie).contains_key("deviceId") {
-        cookie = merge_set_cookies(
-            &cookie,
-            std::iter::once(format!("deviceId={}", persistent_device_id()?)),
-        );
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(storage_error(error)),
     }
-    if cookie != session.cookie {
-        let mut updated = session.clone();
-        updated.cookie = cookie.clone();
-        save_session(app, &updated)?;
-    }
-    Ok(cookie)
 }
 
-fn save_pending_session(app: &AppHandle, phone: &str, cookie: &str) -> Result<()> {
-    write_private_session(
-        &pending_path(app)?,
-        &Session {
-            cookie: cookie.to_string(),
-            nickname: String::new(),
-            phone: phone.to_string(),
-        },
-    )
-}
-
-fn take_pending_session(app: &AppHandle, phone: &str) -> Result<String> {
-    let path = pending_path(app)?;
-    secure_directory(path.parent().context("NETEASE_STORAGE")?)?;
-    let session = read_private_session(&path)?;
-    if let Some(session) = session {
-        let fresh = fs::metadata(&path)
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age <= std::time::Duration::from_secs(600));
-        fs::remove_file(path).map_err(|_| anyhow!("NETEASE_STORAGE"))?;
-        if fresh && session.phone == phone {
-            return Ok(session.cookie);
+fn clear_local_credentials(dir: &Path) -> Result<()> {
+    // Attempt every file even if one is unreadable or locked.
+    let mut result = remove_if_present(&dir.join("session.json"));
+    result = result.and(remove_if_present(&dir.join("pending.json")));
+    for entry in fs::read_dir(dir).map_err(storage_error)? {
+        let entry = entry.map_err(storage_error)?;
+        let name = entry.file_name();
+        if let Some(nonce) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("session-"))
+            .and_then(|n| n.strip_suffix(".tmp"))
+            && nonce.len() == 32
+            && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            result = result.and(remove_if_present(&entry.path()));
         }
     }
-    Ok(String::new())
-}
-
-fn remove_session(app: &AppHandle) -> Result<()> {
-    let dir = storage_dir(app)?;
-    secure_directory(&dir)?;
-    for path in [dir.join("session.json"), dir.join("pending.json")] {
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => bail!("NETEASE_STORAGE"),
-        }
-    }
-    Ok(())
+    result
 }
 
 #[cfg(unix)]
@@ -266,82 +300,119 @@ fn secure_directory(path: &Path) -> Result<()> {
         .map_err(|_| anyhow!("NETEASE_PERMISSION"))
 }
 
-#[cfg(windows)]
-fn secure_directory(path: &Path) -> Result<()> {
-    let script = r#"$ErrorActionPreference='Stop'; $p=$env:MSR_NETEASE_ACL_PATH; $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $allowed=@($sid,'S-1-5-18','S-1-5-32-544','S-1-3-0'); $acl=Get-Acl -LiteralPath $p; foreach($r in $acl.Access){ $entry=$r.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value; if($entry -notin $allowed){ throw 'Unexpected ACL' } }"#;
-    let output = std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            script,
-        ])
-        .env("MSR_NETEASE_ACL_PATH", path)
-        .creation_flags(0x08000000)
-        .output()
-        .map_err(|_error| {
-            #[cfg(test)]
-            eprintln!("Windows ACL helper failed to start: {_error}");
-            anyhow!("NETEASE_PERMISSION")
-        })?;
-    #[cfg(test)]
-    if !output.status.success() {
-        eprintln!(
-            "Windows ACL helper failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    ensure!(output.status.success(), "NETEASE_PERMISSION");
-    Ok(())
-}
-
 #[cfg(not(any(unix, windows)))]
 fn secure_directory(_path: &Path) -> Result<()> {
     bail!("NETEASE_PERMISSION")
 }
 
-fn cookie_map(cookie: &str) -> HashMap<String, String> {
+fn valid_cookie_name(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        && !matches!(
+            key.to_ascii_lowercase().as_str(),
+            "path"
+                | "domain"
+                | "expires"
+                | "max-age"
+                | "samesite"
+                | "priority"
+                | "secure"
+                | "httponly"
+                | "partitioned"
+                | "__proto__"
+                | "prototype"
+                | "constructor"
+        )
+}
+
+fn cookie_map(cookie: &str) -> BTreeMap<String, String> {
     cookie
         .split(';')
         .filter_map(|pair| pair.trim().split_once('='))
-        .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
-        .filter(|(key, value)| !key.is_empty() && !value.is_empty())
+        .map(|(key, value)| (key.trim(), value.trim()))
+        .filter(|(key, value)| {
+            valid_cookie_name(key) && !value.is_empty() && !value.chars().any(char::is_control)
+        })
+        .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect()
 }
 
-fn merge_set_cookies(cookie: &str, values: impl Iterator<Item = String>) -> String {
-    let mut all = cookie_map(cookie);
-    for value in values {
-        let pair = value.split(';').next().unwrap_or(&value);
-        if let Some((key, value)) = pair.trim().split_once('=') {
-            if !key.trim().is_empty() && !value.trim().is_empty() {
-                all.insert(key.trim().to_string(), value.trim().to_string());
-            }
-        }
-    }
-    let mut entries: Vec<_> = all.into_iter().collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    entries
+fn has_login_cookie(cookie: &str) -> bool {
+    cookie_map(cookie).contains_key("MUSIC_U")
+}
+
+fn anonymous_login_cookie(cookie: &str) -> String {
+    cookie_map(cookie)
         .into_iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "MUSIC_U" | "MUSIC_A" | "__csrf"))
         .map(|(key, value)| format!("{key}={value}"))
         .collect::<Vec<_>>()
         .join("; ")
 }
 
-fn persistent_device_id() -> Result<&'static str> {
-    static DEVICE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    if let Some(value) = DEVICE_ID.get() {
-        return Ok(value);
+fn expired_cookie(attributes: std::str::Split<'_, char>) -> bool {
+    let mut expired = false;
+    for attr in attributes {
+        let Some((key, value)) = attr.trim().split_once('=') else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("max-age")
+            && let Ok(age) = value.trim().parse::<i64>()
+        {
+            return age <= 0;
+        }
+        if key.eq_ignore_ascii_case("expires") {
+            expired = chrono::DateTime::parse_from_rfc2822(&value.trim().replace('-', " "))
+                .is_ok_and(|date| date <= chrono::Utc::now());
+        }
     }
-    let mut bytes = [0_u8; 16];
-    getrandom::getrandom(&mut bytes).map_err(|_| anyhow!("NETEASE_REQUEST"))?;
-    let _ = DEVICE_ID.set(hex::encode(bytes));
-    DEVICE_ID
-        .get()
-        .map(String::as_str)
-        .context("NETEASE_REQUEST")
+    expired
+}
+
+fn merge_set_cookies(cookie: &str, values: impl Iterator<Item = String>) -> String {
+    let mut all = cookie_map(cookie);
+    for header in values {
+        let mut parts = header.split(';');
+        let Some((key, value)) = parts.next().and_then(|pair| pair.trim().split_once('=')) else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if !valid_cookie_name(key) || value.chars().any(char::is_control) {
+            continue;
+        }
+        if value.is_empty() || expired_cookie(parts) {
+            all.remove(key);
+        } else {
+            all.insert(key.to_string(), value.to_string());
+        }
+    }
+    all.into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn is_risk(code: i64, body: &Value) -> bool {
+    if matches!(code, -462 | 429 | 503 | 509 | 405) {
+        return true;
+    }
+    let text = [
+        body.get("message"),
+        body.get("msg"),
+        body.pointer("/data/message"),
+        body.pointer("/data/msg"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_str)
+    .unwrap_or_default();
+    text.contains("风控")
+        || text.contains("風控")
+        || text.contains("高频")
+        || text.contains("高頻")
+        || text.to_ascii_lowercase().contains("risk")
 }
 
 fn api_code(body: &Value) -> Result<i64> {
@@ -435,8 +506,6 @@ fn nickname(body: &Value) -> String {
     [
         body.pointer("/profile/nickname"),
         body.pointer("/data/profile/nickname"),
-        body.pointer("/data/account/userName"),
-        body.pointer("/account/userName"),
     ]
     .into_iter()
     .flatten()
@@ -453,27 +522,191 @@ fn call_query(cookie: &str, values: Value) -> Value {
     values
 }
 
-fn refresh_cookies(app: &AppHandle, session: &Session, cookies: Vec<String>) -> Result<()> {
-    refresh_session_cookies(app, session, cookies.into_iter()).map(|_| ())
+fn update_session(dir: &Path, session: &Session, cookies: Vec<String>, name: &str) -> Result<bool> {
+    let cookie = merge_set_cookies(&session.cookie, cookies.into_iter());
+    let path = dir.join("session.json");
+    if !has_login_cookie(&cookie) {
+        remove_if_present(&path)?;
+        return Ok(false);
+    }
+    if session.needs_migration || session.cookie != cookie || name != session.nickname {
+        write_private_session(
+            &path,
+            &Session {
+                cookie,
+                nickname: name.to_string(),
+                needs_migration: false,
+            },
+        )?;
+    }
+    Ok(true)
 }
 
-pub async fn send_captcha(app: &AppHandle, phone: &str, countrycode: &str) -> Result<()> {
-    validate_phone(phone, countrycode)?;
-    let response = crate::node_api::call(
-        app,
-        "captcha_sent",
-        json!({"phone":phone,"ctcode":countrycode,"cookie":""}),
-    )
-    .await?;
+// Only confirmed authenticated responses may rotate credentials. Transient
+// failures must never replace a good session with an anonymous or empty one.
+fn check_response(
+    dir: &Path,
+    session: Option<&Session>,
+    response: NodeResponse,
+    rejected: &'static str,
+) -> Result<Value> {
     let code = api_code(&response.body)?;
-    if code != 200 {
-        bail!(captcha_send_error(code));
+    ensure!(!is_risk(code, &response.body), "NETEASE_RISK_CONTROL");
+    if matches!(code, 301 | 401) {
+        if session.is_some() {
+            remove_if_present(&dir.join("session.json"))?;
+        }
+        bail!("NETEASE_AUTH_REQUIRED");
     }
-    let cookie = merge_set_cookies("", response.cookies.into_iter());
-    if !cookie.is_empty() {
-        save_pending_session(app, phone, &cookie)?;
+    ensure!(code == 200, rejected);
+    if let Some(session) = session {
+        ensure!(
+            update_session(dir, session, response.cookies, &session.nickname)?,
+            "NETEASE_AUTH_REQUIRED"
+        );
     }
+    Ok(response.body)
+}
+
+// Detect a read-only profile before requesting an SMS or using a one-time code.
+fn prepare_login(dir: &Path) -> Result<()> {
+    secure_directory(dir)?;
+    remove_if_present(&dir.join("pending.json"))?;
+    tempfile::NamedTempFile::new_in(dir)
+        .map_err(storage_error)?
+        .close()
+        .map_err(storage_error)?;
     Ok(())
+}
+
+fn check_login_reply(
+    stage: AuthStage,
+    response: &NodeResponse,
+    cookie: &str,
+    state: &mut AuthState,
+) -> AuthResult<()> {
+    let mut body = &response.body;
+    let mut code = stage.wrap(api_code(body))?;
+    if code == 200 && body.pointer("/data/code").is_some() {
+        body = &body["data"];
+        code = stage.wrap(api_code(body))?;
+    }
+    if code == 200 {
+        if body.get("data").and_then(Value::as_bool) == Some(false) {
+            return Err(stage.rejected(code, body));
+        }
+        return Ok(());
+    }
+    let mut error = stage.rejected(code, body);
+    if error.code == "NETEASE_VERIFICATION_REQUIRED" {
+        // Retain rotated challenge cookies for this attempt only. A rejected
+        // response can never create an authenticated session.
+        let cookie = merge_set_cookies(
+            cookie,
+            response.cookies.iter().cloned().chain(["MUSIC_U=".into()]),
+        );
+        if stage == AuthStage::Login
+            && let Some(sms) = &mut state.sms
+        {
+            sms.cookie.clone_from(&cookie);
+        }
+        state.verification = Verification::from_response(body, &cookie);
+        error.verification_available = state
+            .verification
+            .as_ref()
+            .is_some_and(Verification::has_qr);
+        error.verification_page = state
+            .verification
+            .as_ref()
+            .is_some_and(Verification::has_page);
+    }
+    Err(error)
+}
+
+pub async fn send_captcha(app: &AppHandle, phone: &str, countrycode: &str) -> AuthResult<()> {
+    AuthStage::Input.wrap(validate_phone(phone, countrycode))?;
+    let mut state = SESSION_REQUEST.lock().await;
+    AuthStage::Preflight.wrap(storage_dir(app).and_then(|dir| prepare_login(&dir)))?;
+    state.qr = None;
+    state.verification = None;
+    let stage = AuthStage::SendSms;
+    let response = stage.wrap(
+        crate::node_api::call(
+            app,
+            "captcha_sent",
+            json!({"phone":phone,"ctcode":countrycode,"cookie":""}),
+        )
+        .await,
+    )?;
+    remember_sms(&mut state, phone, countrycode, response)
+}
+
+fn remember_sms(
+    state: &mut AuthState,
+    phone: &str,
+    countrycode: &str,
+    response: NodeResponse,
+) -> AuthResult<()> {
+    check_login_reply(AuthStage::SendSms, &response, "", state)?;
+    // Only cookies from this fresh SMS exchange may accompany its code.
+    // Never import a signed-in account from a captcha response.
+    let cookie = merge_set_cookies("", response.cookies.into_iter().chain(["MUSIC_U=".into()]));
+    state.sms = Some(PendingLogin {
+        phone: phone.to_owned(),
+        countrycode: countrycode.to_owned(),
+        created: Instant::now(),
+        cookie,
+    });
+    Ok(())
+}
+
+fn finish_login(
+    dir: &Path,
+    pending: &str,
+    response: NodeResponse,
+    state: &mut AuthState,
+) -> AuthResult<AuthStatus> {
+    check_login_reply(AuthStage::Login, &response, pending, state)?;
+    save_login(dir, pending, response, state, 200)
+}
+
+fn save_login(
+    dir: &Path,
+    pending: &str,
+    response: NodeResponse,
+    state: &mut AuthState,
+    success_code: i64,
+) -> AuthResult<AuthStatus> {
+    // The package joins Set-Cookie records (including their attributes) in
+    // body.cookie. Apply the original records last so explicit deletions win.
+    let base = anonymous_login_cookie(pending);
+    let body_cookie = response
+        .body
+        .get("cookie")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let cookie = merge_set_cookies(&base, body_cookie.split(';').map(str::to_owned));
+    let cookie = merge_set_cookies(&cookie, response.cookies.into_iter());
+    if !has_login_cookie(&cookie) {
+        let mut error = AuthStage::ReceiveSession.error("NETEASE_SESSION");
+        error.upstream_code = Some(success_code);
+        return Err(error);
+    }
+    let nickname = nickname(&response.body);
+    AuthStage::SaveSession.wrap(remove_if_present(&dir.join("pending.json")))?;
+    AuthStage::SaveSession.wrap(write_private_session(
+        &dir.join("session.json"),
+        &Session {
+            cookie,
+            nickname: nickname.clone(),
+            needs_migration: false,
+        },
+    ))?;
+    *state = AuthState::default();
+    Ok(AuthStatus {
+        logged_in: true,
+        nickname,
+    })
 }
 
 pub async fn login(
@@ -481,115 +714,208 @@ pub async fn login(
     phone: &str,
     countrycode: &str,
     captcha: &str,
-) -> Result<AuthStatus> {
-    let _guard = session_request_lock().lock().await;
-    validate_phone(phone, countrycode)?;
-    ensure!(
-        !captcha.is_empty() && captcha.len() <= 32 && captcha.bytes().all(|b| b.is_ascii_digit()),
-        "NETEASE_CAPTCHA_INVALID"
-    );
-    let pending = take_pending_session(app, phone)?;
-    let response = crate::node_api::call(app, "login_cellphone", json!({"phone":phone,"countrycode":countrycode,"captcha":captcha,"sca":"","cookie":pending})).await?;
-    let body = response.body;
-    let code = api_code(&body)?;
-    if code != 200 {
-        bail!(login_error(code));
+) -> AuthResult<AuthStatus> {
+    AuthStage::Input.wrap(validate_phone(phone, countrycode))?;
+    if captcha.is_empty() || captcha.len() > 32 || !captcha.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AuthStage::Input.error("NETEASE_CAPTCHA_INVALID"));
     }
-    let mut cookie = merge_set_cookies(&pending, response.cookies.into_iter());
-    if let Some(value) = body.get("cookie").and_then(Value::as_str) {
-        cookie = merge_set_cookies(&cookie, value.split(';').map(str::to_string));
-    }
-    ensure!(
-        cookie_map(&cookie).contains_key("MUSIC_U"),
-        "NETEASE_SESSION"
-    );
-    let status = AuthStatus {
-        logged_in: true,
-        nickname: nickname(&body),
-    };
-    save_session(
-        app,
-        &Session {
-            cookie,
-            nickname: status.nickname.clone(),
-            phone: String::new(),
-        },
+    let mut state = SESSION_REQUEST.lock().await;
+    let cookie = state.login_cookie(phone, countrycode)?;
+    let dir = AuthStage::Preflight.wrap(storage_dir(app))?;
+    AuthStage::Preflight.wrap(prepare_login(&dir))?;
+    state.qr = None;
+    state.verification = None;
+    let response = AuthStage::Login.wrap(
+        crate::node_api::call(
+            app,
+            "login_cellphone",
+            json!({
+                "phone":phone, "countrycode":countrycode, "captcha":captcha, "sca":"",
+                "cookie":cookie
+            }),
+        )
+        .await,
     )?;
-    Ok(status)
+    finish_login(&dir, &cookie, response, &mut state)
 }
 
-pub async fn auth_status(app: &AppHandle) -> Result<AuthStatus> {
-    let _guard = session_request_lock().lock().await;
-    let Some(session) = read_session(app)? else {
-        return Ok(AuthStatus {
-            logged_in: false,
-            nickname: String::new(),
-        });
+fn verify_status(dir: &Path, session: &Session, response: NodeResponse) -> AuthResult<AuthStatus> {
+    let stage = AuthStage::CheckSession;
+    let outer = &response.body;
+    let body = if outer.get("code").is_none() || stage.wrap(api_code(outer))? == 200 {
+        outer
+            .get("data")
+            .filter(|data| data.is_object())
+            .unwrap_or(outer)
+    } else {
+        outer
     };
-    let response =
-        crate::node_api::call(app, "login_status", json!({"cookie":session.cookie})).await?;
-    refresh_cookies(app, &session, response.cookies)?;
-    let body = response.body;
-    let body = body
-        .get("data")
-        .filter(|data| data.get("code").is_some())
-        .unwrap_or(&body);
-    if api_code(body)? != 200
-        || !(body.get("account").is_some_and(|v| !v.is_null())
-            || body.get("profile").is_some_and(|v| !v.is_null()))
-    {
-        return Ok(AuthStatus {
-            logged_in: false,
-            nickname: String::new(),
-        });
+    let code = if body.get("code").is_some() {
+        stage.wrap(api_code(body))?
+    } else {
+        stage.wrap(api_code(outer))?
+    };
+    let account = body.get("account");
+    let profile = body.get("profile");
+    let anonymous = code == 200
+        && (account.is_some() || profile.is_some())
+        && account.is_none_or(Value::is_null)
+        && profile.is_none_or(Value::is_null);
+    if matches!(code, 301 | 401) || anonymous {
+        AuthStage::ClearSession.wrap(remove_if_present(&dir.join("session.json")))?;
+        return Ok(AuthStatus::default());
     }
-    let name = nickname(body);
+    if code != 200 {
+        return Err(stage.rejected(code, body));
+    }
+    if !account.is_some_and(Value::is_object) && !profile.is_some_and(Value::is_object) {
+        return Err(stage.error("NETEASE_RESPONSE"));
+    }
+    let mut name = nickname(body);
+    if name.is_empty() {
+        name.clone_from(&session.nickname);
+    }
+    if !AuthStage::SaveSession.wrap(update_session(dir, session, response.cookies, &name))? {
+        return Ok(AuthStatus::default());
+    }
     Ok(AuthStatus {
         logged_in: true,
-        nickname: if name.is_empty() {
-            session.nickname
-        } else {
-            name
-        },
+        nickname: name,
     })
 }
 
-pub async fn logout(app: &AppHandle) -> Result<()> {
-    let _guard = session_request_lock().lock().await;
-    let session = read_session(app)?;
-    remove_session(app)?;
-    if let Some(session) = session {
-        let _ = crate::node_api::call(app, "logout", json!({"cookie":session.cookie})).await;
+pub async fn auth_status(app: &AppHandle) -> AuthResult<AuthStatus> {
+    let _guard = SESSION_REQUEST.lock().await;
+    let dir = AuthStage::LoadSession.wrap(storage_dir(app))?;
+    // Pre-migration builds wrote the phone and challenge to disk.
+    AuthStage::ClearSession.wrap(remove_if_present(&dir.join("pending.json")))?;
+    let Some(session) = AuthStage::LoadSession.wrap(read_session(&dir))? else {
+        return Ok(AuthStatus::default());
+    };
+    let response = AuthStage::CheckSession
+        .wrap(crate::node_api::call(app, "login_status", json!({"cookie":session.cookie})).await)?;
+    verify_status(&dir, &session, response)
+}
+
+async fn logout_from<F, Fut>(dir: &Path, remote: F) -> Result<bool>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<NodeResponse>>,
+{
+    let session = read_session(dir);
+    // Local sign-out must work even if the file cannot be decoded or the
+    // network is down. The bool only reports remote acknowledgement.
+    clear_local_credentials(dir)?;
+    let session = match session {
+        Ok(Some(session)) => session,
+        Ok(None) => return Ok(true),
+        Err(_) => return Ok(false),
+    };
+    let response = tokio::time::timeout(Duration::from_secs(8), remote(session.cookie)).await;
+    Ok(matches!(response, Ok(Ok(reply)) if matches!(api_code(&reply.body), Ok(200 | 301 | 401))))
+}
+
+pub async fn logout(app: &AppHandle) -> AuthResult<bool> {
+    let mut state = SESSION_REQUEST.lock().await;
+    *state = AuthState::default();
+    let stage = AuthStage::ClearSession;
+    stage.wrap(
+        logout_from(&stage.wrap(storage_dir(app))?, |cookie| async move {
+            crate::node_api::call(app, "logout", json!({"cookie":cookie})).await
+        })
+        .await,
+    )
+}
+
+fn check_catalog_response(method: &str, body: &Value) -> Result<()> {
+    let code = api_code(body)?;
+    if code == -462 {
+        bail!(if method == "album" {
+            "NETEASE_ALBUM_VERIFICATION"
+        } else {
+            "NETEASE_CATALOG_VERIFICATION"
+        });
     }
+    ensure!(!is_risk(code, body), "NETEASE_RISK_CONTROL");
+    ensure!(code == 200, "NETEASE_CATALOG_REJECTED");
     Ok(())
 }
 
-pub async fn fetch_artist_songs(
-    app: &AppHandle,
-    artist_id: &str,
-    offset: u64,
-    limit: u64,
-) -> Result<Vec<Value>> {
-    ensure!(
-        !artist_id.is_empty() && artist_id.bytes().all(|b| b.is_ascii_digit()),
-        "NETEASE_REQUEST"
-    );
-    ensure!(limit > 0 && limit <= 100, "NETEASE_REQUEST");
-    let response = crate::node_api::call(
-        app,
-        "artist_songs",
-        json!({"id":artist_id,"offset":offset,"limit":limit,"order":"hot"}),
-    )
-    .await?;
-    ensure!(api_code(&response.body)? == 200, "NETEASE_CATALOG_REJECTED");
-    response
-        .body
-        .pointer("/songs")
-        .or_else(|| response.body.pointer("/data/songs"))
-        .or_else(|| response.body.pointer("/data"))
-        .and_then(Value::as_array)
-        .cloned()
-        .ok_or_else(|| anyhow!("NETEASE_RESPONSE"))
+// One read-only session for the entire refresh. The outer SESSION_LOCK
+// serializes login/logout and downloads. Public metadata responses must
+// never replace saved credentials or invalidate a working download session.
+pub(crate) struct Catalog<'a> {
+    app: &'a AppHandle,
+    cookie: String,
+}
+
+pub(crate) struct ArtistPage {
+    pub songs: Vec<Value>,
+    pub more: Option<bool>,
+}
+
+fn catalog_cookie(dir: &Path) -> Result<String> {
+    Ok(read_session(dir)?
+        .map(|session| session.cookie)
+        .unwrap_or_default())
+}
+
+impl<'a> Catalog<'a> {
+    pub(crate) async fn open(app: &'a AppHandle) -> Result<Self> {
+        let _guard = SESSION_REQUEST.lock().await;
+        let cookie = catalog_cookie(&storage_dir(app)?)?;
+        Ok(Self { app, cookie })
+    }
+
+    async fn request(&self, method: &'static str, query: Value) -> Result<Value> {
+        let response =
+            crate::node_api::call(self.app, method, call_query(&self.cookie, query)).await?;
+        check_catalog_response(method, &response.body)?;
+        Ok(response.body)
+    }
+
+    pub(crate) async fn artist_songs(
+        &self,
+        artist_id: &str,
+        offset: u64,
+        limit: u64,
+    ) -> Result<ArtistPage> {
+        ensure!(
+            !artist_id.is_empty() && artist_id.bytes().all(|b| b.is_ascii_digit()),
+            "NETEASE_REQUEST"
+        );
+        ensure!(limit > 0 && limit <= 100, "NETEASE_REQUEST");
+        let mut body = self
+            .request(
+                "artist_songs",
+                json!({"id":artist_id,"offset":offset,"limit":limit,"order":"hot"}),
+            )
+            .await?;
+        let more = body
+            .get("more")
+            .or_else(|| body.pointer("/data/more"))
+            .and_then(Value::as_bool);
+        let items = if body.get("songs").is_some() {
+            body["songs"].take()
+        } else if body.pointer("/data/songs").is_some() {
+            body["data"]["songs"].take()
+        } else {
+            body["data"].take()
+        };
+        let Value::Array(songs) = items else {
+            bail!("NETEASE_RESPONSE")
+        };
+        Ok(ArtistPage { songs, more })
+    }
+
+    pub(crate) async fn album_date(&self, album_id: &str) -> Result<Option<String>> {
+        ensure!(
+            !album_id.is_empty() && album_id.bytes().all(|b| b.is_ascii_digit()),
+            "NETEASE_REQUEST"
+        );
+        let body = self.request("album", json!({"id":album_id})).await?;
+        Ok(crate::models::publish_date(&body["album"]["publishTime"]))
+    }
 }
 
 pub async fn fetch_song_detail(
@@ -600,20 +926,17 @@ pub async fn fetch_song_detail(
         !song.id.is_empty() && song.id.bytes().all(|b| b.is_ascii_digit()),
         "NETEASE_REQUEST"
     );
-    let _guard = session_request_lock().lock().await;
-    let session = read_session(app)?;
+    let _guard = SESSION_REQUEST.lock().await;
+    let dir = storage_dir(app)?;
+    let session = read_session(&dir)?;
     let cookie = session.as_ref().map(|s| s.cookie.as_str()).unwrap_or("");
     let response = crate::node_api::call(
         app,
         "song_detail",
-        call_query(cookie, json!({"ids":song.id})),
+        call_query(cookie, json!({"ids":song.id,"randomCNIP":true})),
     )
     .await?;
-    if let Some(s) = &session {
-        refresh_cookies(app, s, response.cookies)?;
-    }
-    let body = response.body;
-    ensure!(api_code(&body)? == 200, "NETEASE_RESPONSE");
+    let body = check_response(&dir, session.as_ref(), response, "NETEASE_RESPONSE")?;
     let detail = body
         .get("songs")
         .and_then(Value::as_array)
@@ -627,11 +950,6 @@ pub async fn fetch_song_detail(
     let mut enriched = song.clone();
     enriched.merge_netease_detail(detail);
     Ok(enriched)
-}
-
-fn session_request_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 pub async fn fetch_song_source(
@@ -648,32 +966,30 @@ pub async fn fetch_song_source(
         matches!(level, "standard" | "exhigh" | "lossless" | "hires"),
         "NETEASE_QUALITY_UNSUPPORTED"
     );
-    let _guard = session_request_lock().lock().await;
-    let session = read_session(app)?.ok_or_else(|| anyhow!("NETEASE_AUTH_REQUIRED"))?;
+    let _guard = SESSION_REQUEST.lock().await;
+    let dir = storage_dir(app)?;
+    let session = read_session(&dir)?.ok_or_else(|| anyhow!("NETEASE_AUTH_REQUIRED"))?;
     let response = crate::node_api::call(
         app,
         api.method(),
         api.query(song_id, level, &session.cookie)?,
     )
     .await?;
-    refresh_cookies(app, &session, response.cookies)?;
-    if matches!(api_code(&response.body)?, 301 | 401) {
-        bail!("NETEASE_AUTH_REQUIRED");
-    }
-    ensure!(api_code(&response.body)? == 200, "NETEASE_SOURCE_REJECTED");
-    let data = response
-        .body
+    let body = check_response(&dir, Some(&session), response, "NETEASE_SOURCE_REJECTED")?;
+    let data = body
         .pointer("/data/0")
-        .or_else(|| response.body.get("data"))
+        .or_else(|| body.get("data"))
         .filter(|v| v.is_object())
         .ok_or_else(|| anyhow!("NETEASE_SOURCE_MISSING"))?;
-    ensure!(
-        !data.get("code").is_some_and(|v| v
-            .as_i64()
-            .or_else(|| v.as_str()?.parse().ok())
-            .is_some_and(|c| c == 301 || c == 401)),
-        "NETEASE_AUTH_REQUIRED"
-    );
+    if matches!(api_code(data), Ok(301 | 401)) {
+        remove_if_present(&dir.join("session.json"))?;
+        bail!("NETEASE_AUTH_REQUIRED");
+    }
+    if let Ok(code) = api_code(data)
+        && is_risk(code, data)
+    {
+        bail!("NETEASE_RISK_CONTROL");
+    }
     let (url, quality, format) = parse_source_data(data, song_id, level)?;
     let parsed = normalize_source_url(url)?;
     Ok(AudioSource {
@@ -688,34 +1004,21 @@ pub async fn fetch_lyric(app: &AppHandle, id: &str) -> Result<Option<String>> {
         !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
         "NETEASE_REQUEST"
     );
-    let _guard = session_request_lock().lock().await;
-    let session = read_session(app)?.ok_or_else(|| anyhow!("NETEASE_AUTH_REQUIRED"))?;
-    let response =
-        crate::node_api::call(app, "lyric", json!({"id":id,"cookie":session.cookie})).await?;
-    refresh_cookies(app, &session, response.cookies)?;
-    ensure!(api_code(&response.body)? == 200, "NETEASE_LYRIC_REJECTED");
-    Ok(response
-        .body
+    let _guard = SESSION_REQUEST.lock().await;
+    let dir = storage_dir(app)?;
+    let session = read_session(&dir)?.ok_or_else(|| anyhow!("NETEASE_AUTH_REQUIRED"))?;
+    let response = crate::node_api::call(
+        app,
+        "lyric",
+        json!({"id":id,"cookie":session.cookie,"randomCNIP":true}),
+    )
+    .await?;
+    let body = check_response(&dir, Some(&session), response, "NETEASE_LYRIC_REJECTED")?;
+    Ok(body
         .pointer("/lrc/lyric")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string))
-}
-
-fn captcha_send_error(code: i64) -> &'static str {
-    if matches!(code, 429 | 503 | 509) {
-        "NETEASE_RISK_CONTROL"
-    } else {
-        "NETEASE_CAPTCHA_SEND_FAILED"
-    }
-}
-
-fn login_error(code: i64) -> &'static str {
-    match code {
-        400 | 502 => "NETEASE_CAPTCHA_INVALID",
-        429 | 503 | 509 => "NETEASE_RISK_CONTROL",
-        _ => "NETEASE_AUTH_FAILED",
-    }
 }
 
 fn validate_phone(phone: &str, countrycode: &str) -> Result<()> {
@@ -875,6 +1178,12 @@ mod tests {
             ))
             .contains_key("MUSIC_U")
         );
+        assert_eq!(
+            cookie_map(&anonymous_login_cookie(
+                "MUSIC_U=old; __csrf=stale; NMTID=device; deviceId=abc"
+            )),
+            cookie_map("NMTID=device; deviceId=abc")
+        );
     }
 
     #[tokio::test]
@@ -920,7 +1229,7 @@ mod tests {
             &runtime,
             &cache,
             "artist_songs",
-            json!({"id":"122546004","offset":0,"limit":1,"order":"hot","cookie":""}),
+            json!({"id":"122546004","offset":0,"limit":1,"order":"hot","cookie":session.cookie}),
         )
         .await
         .unwrap();

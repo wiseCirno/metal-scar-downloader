@@ -4,6 +4,11 @@
   "version": "1.0.0",
   "type": "commonjs",
   "dependencies": {
-    "@neteasecloudmusicapienhanced/api": "4.41.1"
+    "NeteaseCloudMusicApi": "4.34.1"
+  },
+  "overrides": {
+    "get-uri": {
+      "basic-ftp": "6.2.8"
+    }
   }
 }

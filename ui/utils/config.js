@@ -1,6 +1,6 @@
-import { load } from "@tauri-apps/plugin-store"
+import { invoke } from "@tauri-apps/api/core"
 
-const DEFAULT_CONFIG = {
+export const DEFAULT_CONFIG = {
   download_path: "",
   concurrent_downloads: 3,
   download_instrumental: false,
@@ -18,12 +18,6 @@ export const CONFIG_CHANGED_EVENT = "app-config-changed"
 
 const CONFIG_KEYS = Object.keys(DEFAULT_CONFIG)
 const AUDIO_QUALITIES = new Set(["standard", "higher", "exhigh", "lossless", "hires"])
-let storeInstance = null
-
-async function getStore() {
-  if (!storeInstance) storeInstance = await load("config.json", { autoSave: true })
-  return storeInstance
-}
 
 function migrateConfig(config) {
   const migrated = { ...DEFAULT_CONFIG }
@@ -43,26 +37,13 @@ function migrateConfig(config) {
   return migrated
 }
 
-async function readAndMigrate() {
-  const store = await getStore()
-  const existing = await store.get("app_config")
-  const migrated = migrateConfig(existing)
-  await store.set("app_config", migrated)
-  return migrated
-}
-
-export async function initConfig() {
-  await readAndMigrate()
-}
-
 export async function getConfig() {
-  return readAndMigrate()
+  return migrateConfig(await invoke("get_app_config"))
 }
 
 export async function saveConfig(config) {
-  const store = await getStore()
   const nextConfig = migrateConfig(config)
-  await store.set("app_config", nextConfig)
+  await invoke("save_app_config", { config: nextConfig })
   window.dispatchEvent(new CustomEvent(CONFIG_CHANGED_EVENT, { detail: nextConfig }))
 }
 

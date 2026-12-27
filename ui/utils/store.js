@@ -3,10 +3,11 @@ import { listen } from "@tauri-apps/api/event"
 import { create } from "zustand"
 import packageJson from "#/package.json"
 import { getConfig } from "@/utils/config"
-import { safeNeteaseErrorCode, translate } from "@/utils/i18n"
+import { authIssue, safeNeteaseErrorCode, translate } from "@/utils/i18n"
 import { isInstrumental } from "@/utils/library"
 import { extractYears } from "@/utils/year"
 
+let authRequest
 const pendingStates = new Set(["queued", "downloading", "processing", "cancelling"])
 export const isPendingDownload = (item) => pendingStates.has(item?.state)
 export const useAppStore = create((set, get) => ({
@@ -17,27 +18,28 @@ export const useAppStore = create((set, get) => ({
   loading: false,
   isDownloading: false,
   neteaseLoggedIn: false,
-  neteaseAuthRevision: 0,
+  neteaseAuth: null,
   activeBatchId: null,
   downloadIds: [],
   downloadItems: {},
   downloadsOpen: false,
   setDownloadsOpen: (downloadsOpen) => set({ downloadsOpen }),
-  setNeteaseLoggedIn: (neteaseLoggedIn) =>
-    set((state) => ({ neteaseLoggedIn: neteaseLoggedIn === true, neteaseAuthRevision: state.neteaseAuthRevision + 1 })),
-  refreshNeteaseAuthStatus: async () => {
-    const revision = get().neteaseAuthRevision
-    try {
-      const status = await invoke("netease_auth_status")
-      if (get().neteaseAuthRevision !== revision) return get().neteaseLoggedIn
-      const loggedIn = status?.logged_in === true
-      set({ neteaseLoggedIn: loggedIn })
-      return loggedIn
-    } catch {
-      if (get().neteaseAuthRevision !== revision) return get().neteaseLoggedIn
-      set({ neteaseLoggedIn: false })
-      return false
-    }
+  setNeteaseAuth: (auth) => {
+    // Ignore a late status response after login, expiry or local sign-out.
+    authRequest = null
+    set({ neteaseAuth: auth, neteaseLoggedIn: auth?.logged_in === true })
+  },
+  refreshNeteaseAuthStatus: () => {
+    if (authRequest) return authRequest
+    if (get().neteaseAuth?.error) set({ neteaseAuth: null })
+    const request = invoke("netease_auth_status")
+      .catch((error) => ({ error: authIssue(error, "check_session") }))
+      .then((status) => {
+        if (authRequest === request) get().setNeteaseAuth(status)
+        return get().neteaseLoggedIn
+      })
+    authRequest = request
+    return request
   },
   patchDownload: (id, patch) =>
     set((state) => {
@@ -151,7 +153,7 @@ export const useAppStore = create((set, get) => ({
     let language = "zh-Hans"
     let progressTimer
     let progressUpdates = new Map()
-    set({ isDownloading: true, activeBatchId: batchId, downloadsOpen: true })
+    set({ isDownloading: true, activeBatchId: batchId })
     const flushProgress = () => {
       if (!progressUpdates.size) return
       const updates = progressUpdates
@@ -217,7 +219,9 @@ export const useAppStore = create((set, get) => ({
           } else if (stage === "error") {
             progressUpdates.delete(id)
             if (log_path) failureLogPath = log_path
-            const reason = translate(language, safeNeteaseErrorCode(error) || "operationFailed")
+            const code = safeNeteaseErrorCode(error)
+            if (code === "NETEASE_AUTH_REQUIRED") get().setNeteaseAuth({ logged_in: false })
+            const reason = translate(language, code || "operationFailed")
             failures.push(`${item.song.title}: ${reason}${log_error ? ` · ${log_error}` : ""}`)
             get().patchDownload(id, {
               state: "failed",
@@ -257,7 +261,9 @@ export const useAppStore = create((set, get) => ({
       })
       return { successCount, failCount, cancelledCount, successSongIds }
     } catch (error) {
-      const reason = translate(language, safeNeteaseErrorCode(error) || "operationFailed")
+      const code = safeNeteaseErrorCode(error)
+      if (code === "NETEASE_AUTH_REQUIRED") get().setNeteaseAuth({ logged_in: false })
+      const reason = translate(language, code || "operationFailed")
       set((state) => ({
         downloadItems: Object.fromEntries(
           Object.entries(state.downloadItems).map(([id, item]) => [

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
@@ -72,7 +72,7 @@ impl Worker {
             .env("TMP", cache)
             .env("TEMP", cache)
             .env("TMPDIR", cache)
-            .env("DOTENV_CONFIG_QUIET", "true")
+            .env_remove("NETEASE_COOKIE")
             .env_remove("NODE_OPTIONS")
             .env_remove("NODE_PATH")
             .stdin(Stdio::piped())
@@ -131,8 +131,23 @@ impl Worker {
             serde_json::from_slice(&line).map_err(|_| anyhow!("NETEASE_RESPONSE"))?;
         ensure!(envelope.id == self.sequence, "NETEASE_RESPONSE");
         if let Some(code) = envelope.error {
+            let auth = matches!(
+                method,
+                "login_cellphone"
+                    | "login_qr_key"
+                    | "login_qr_create"
+                    | "login_qr_check"
+                    | "captcha_sent"
+                    | "login_status"
+                    | "verify_getQr"
+                    | "verify_qrcodestatus"
+            );
             return Err(anyhow!(match code.as_str() {
-                "NETEASE_NETWORK" => "NETEASE_NETWORK",
+                "NETEASE_TIMEOUT" if auth => "NETEASE_TIMEOUT",
+                "NETEASE_DNS" if auth => "NETEASE_DNS",
+                "NETEASE_TLS" if auth => "NETEASE_TLS",
+                "NETEASE_NETWORK" | "NETEASE_TIMEOUT" | "NETEASE_DNS" | "NETEASE_TLS" =>
+                    "NETEASE_NETWORK",
                 "NETEASE_REQUEST" => "NETEASE_REQUEST",
                 "NETEASE_RESPONSE" => "NETEASE_RESPONSE",
                 _ => "NETEASE_API_UNAVAILABLE",
@@ -149,6 +164,37 @@ impl Worker {
     }
 }
 
+// Only retire complete, app-owned npm trees. Never traverse a link or remove
+// node-cache, a session file, an extraction in progress or a newer bundle.
+pub(crate) fn remove_legacy_runtimes(base: &Path) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(digest) = name.to_str().and_then(|n| n.strip_prefix("runtime-")) else {
+            continue;
+        };
+        let path = entry.path();
+        if digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || !std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.is_dir() && !crate::netease::is_link_or_reparse(&m))
+            || !std::fs::read_to_string(path.join(".ready")).is_ok_and(|s| s == digest)
+            || !path.join("node_modules").is_dir()
+            || !path.join("bridge.cjs").is_file()
+        {
+            continue;
+        }
+        let manifest = std::fs::read(path.join("package.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        if manifest.is_some_and(|m| m["name"] == "metal-scar-netease-api-runtime") {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
 fn unpack_runtime(base: &Path) -> Result<PathBuf> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
@@ -158,10 +204,11 @@ fn unpack_runtime(base: &Path) -> Result<PathBuf> {
     let runtime = base.join(format!("runtime-{digest}"));
     std::fs::create_dir_all(base)?;
     let valid = |path: &Path| {
-        std::fs::read_to_string(path.join(".ready")).is_ok_and(|value| value == *digest)
-            && path
-                .join("node_modules/@neteasecloudmusicapienhanced/api/main.js")
-                .is_file()
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_dir() && !crate::netease::is_link_or_reparse(&m))
+            && std::fs::read_to_string(path.join(".ready")).is_ok_and(|value| value == *digest)
+            && path.join("lib/api.cjs").is_file()
+            && path.join("data/china_ip_ranges.txt").is_file()
             && path
                 .join(if cfg!(windows) {
                     "node.exe"
@@ -174,6 +221,15 @@ fn unpack_runtime(base: &Path) -> Result<PathBuf> {
     if valid(&runtime) {
         return Ok(runtime);
     }
+    // A previous cleanup can leave a half-deleted runtime. Remove only this
+    // version's incomplete directory before extracting a fresh copy.
+    if let Ok(metadata) = std::fs::symlink_metadata(&runtime) {
+        ensure!(
+            metadata.is_dir() && !crate::netease::is_link_or_reparse(&metadata),
+            "NETEASE_STORAGE"
+        );
+        std::fs::remove_dir_all(&runtime)?;
+    }
     let staging = base.join(format!(
         ".extract-{}-{}",
         std::process::id(),
@@ -181,10 +237,10 @@ fn unpack_runtime(base: &Path) -> Result<PathBuf> {
     ));
     std::fs::create_dir(&staging)?;
     let result: Result<()> = (|| {
-        let mut reader = flate2::read::ZlibDecoder::new(PAYLOAD);
+        let mut reader = brotli_decompressor::Decompressor::new(PAYLOAD, 64 * 1024);
         let mut header = [0_u8; 12];
         reader.read_exact(&mut header)?;
-        ensure!(&header[..8] == b"MSRAPI01", "NETEASE_API_UNAVAILABLE");
+        ensure!(&header[..8] == b"MSRAPI02", "NETEASE_API_UNAVAILABLE");
         let count = u32::from_le_bytes(header[8..12].try_into()?);
         ensure!(count <= 10000, "NETEASE_API_UNAVAILABLE");
         let mut total = 0_u64;
@@ -234,7 +290,7 @@ fn unpack_runtime(base: &Path) -> Result<PathBuf> {
         }
         let mut extra = [0_u8; 1];
         ensure!(reader.read(&mut extra)? == 0, "NETEASE_API_UNAVAILABLE");
-        std::fs::write(staging.join(".ready"), &digest)?;
+        std::fs::write(staging.join(".ready"), digest)?;
         ensure!(valid(&staging), "NETEASE_API_UNAVAILABLE");
         match std::fs::rename(&staging, &runtime) {
             Ok(()) => (),
@@ -258,19 +314,17 @@ fn getrandom_nonce() -> Result<String> {
 }
 
 pub async fn call(app: &AppHandle, method: &str, query: Value) -> Result<NodeResponse> {
-    let data = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| anyhow!("NETEASE_STORAGE"))?;
+    let data = crate::netease::storage_dir(app)?;
     static EXTRACTION: Mutex<()> = Mutex::const_new(());
     let runtime = {
         let _guard = EXTRACTION.lock().await;
-        let base = data.join("netease");
+        let base = data.clone();
         tokio::task::spawn_blocking(move || unpack_runtime(&base))
             .await
-            .map_err(|_| anyhow!("NETEASE_API_UNAVAILABLE"))??
+            .map_err(|_| anyhow!("NETEASE_API_UNAVAILABLE"))?
+            .map_err(|_| anyhow!("NETEASE_API_UNAVAILABLE"))?
     };
-    let cache = data.join("netease/node-cache");
+    let cache = data.join("node-cache");
     call_at_paths(&runtime, &cache, method, query).await
 }
 
@@ -291,7 +345,10 @@ pub(crate) async fn call_at_paths(
     let response = tokio::time::timeout(REQUEST_TIMEOUT, worker.request(method, query))
         .await
         .map_err(|_| anyhow!("NETEASE_NETWORK"))??;
-    *slot = Some(worker);
+    // Retire any in-memory session state even on a successful remote logout.
+    if method != "logout" {
+        *slot = Some(worker);
+    }
     Ok(response)
 }
 
@@ -299,33 +356,78 @@ pub(crate) async fn call_at_paths(
 mod tests {
     use super::*;
 
+    #[test]
+    fn cleanup_only_removes_recognized_legacy_runtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let make_tree = |digit: &str| {
+            let digest = digit.repeat(64);
+            let path = base.join(format!("runtime-{digest}"));
+            std::fs::create_dir_all(path.join("node_modules")).unwrap();
+            std::fs::write(path.join(".ready"), digest).unwrap();
+            std::fs::write(path.join("bridge.cjs"), "").unwrap();
+            std::fs::write(
+                path.join("package.json"),
+                br#"{"name":"metal-scar-netease-api-runtime"}"#,
+            )
+            .unwrap();
+            path
+        };
+        let old = make_tree("a");
+        let foreign = make_tree("b");
+        std::fs::write(foreign.join("package.json"), "{}").unwrap();
+        let incomplete = make_tree("c");
+        std::fs::write(incomplete.join(".ready"), "different").unwrap();
+        let current = base.join(format!("runtime-{}", "d".repeat(64)));
+        std::fs::create_dir_all(current.join("lib")).unwrap();
+        std::fs::write(current.join(".ready"), "d".repeat(64)).unwrap();
+        std::fs::write(base.join("session.json"), "keep").unwrap();
+        std::fs::create_dir(base.join("node-cache")).unwrap();
+        remove_legacy_runtimes(base);
+        assert!(!old.exists());
+        assert!(foreign.exists() && incomplete.exists() && current.exists());
+        assert!(base.join("node-cache").exists());
+        assert_eq!(
+            std::fs::read_to_string(base.join("session.json")).unwrap(),
+            "keep"
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires the prepared bundled Node runtime"]
     async fn bundled_worker_health_offline() {
-        let base = std::env::temp_dir().join(format!(
-            "msr-embedded-offline-{}",
-            getrandom_nonce().unwrap()
-        ));
-        let runtime = unpack_runtime(&base).unwrap();
-        assert_eq!(runtime, unpack_runtime(&base).unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = temp.path().canonicalize().unwrap();
+        let base = canonical.as_path();
+        let runtime = unpack_runtime(base).unwrap();
+        assert_eq!(runtime, unpack_runtime(base).unwrap());
+        assert!(!runtime.join("node_modules").exists());
+        std::fs::remove_file(runtime.join("lib/api.cjs")).unwrap();
+        assert_eq!(runtime, unpack_runtime(base).unwrap());
         let health = call_at_paths(&runtime, &base.join("cache"), "health", json!({}))
             .await
             .unwrap();
         assert_eq!(health.body["code"], 200);
+        let manifest: Value =
+            serde_json::from_str(include_str!("../../runtime/netease-api/package.json")).unwrap();
+        assert_eq!(
+            health.body["version"],
+            manifest["dependencies"]["NeteaseCloudMusicApi"]
+        );
         assert!(
-            health.body["version"]
-                .as_str()
-                .is_some_and(|version| !version.is_empty())
+            call_at_paths(&runtime, &base.join("cache"), "not_allowed", json!({}))
+                .await
+                .is_err()
         );
     }
 
     #[tokio::test]
     #[ignore = "requires the prepared bundled Node runtime"]
     async fn bundled_worker_health_and_anonymous_catalog() {
-        let base =
-            std::env::temp_dir().join(format!("msr-embedded-{}", getrandom_nonce().unwrap()));
-        let runtime = unpack_runtime(&base).unwrap();
-        assert_eq!(runtime, unpack_runtime(&base).unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let runtime = unpack_runtime(base).unwrap();
+        assert_eq!(runtime, unpack_runtime(base).unwrap());
         let cache = base.join("cache");
         let health = call_at_paths(&runtime, &cache, "health", json!({}))
             .await

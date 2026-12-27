@@ -1,26 +1,41 @@
 import { Channel, invoke } from "@tauri-apps/api/core"
 import { open } from "@tauri-apps/plugin-dialog"
 import { platform } from "@tauri-apps/plugin-os"
-import { useEffect, useRef, useState } from "react"
+import { MessageSquareText, QrCode } from "lucide-react"
+import { useCallback, useEffect, useRef, useState } from "react"
+import { AuthProblem } from "@/components/auth-problem"
 import { Button } from "@/components/button"
 import { Input } from "@/components/input"
+import { QrLogin } from "@/components/qr-login"
 import { Select } from "@/components/select"
 import { SettingsItem } from "@/components/settings"
 import { cn } from "@/utils/cn"
-import { getConfig, resetConfig, saveConfig } from "@/utils/config"
-import { languageOptions, safeNeteaseErrorCode, useI18n } from "@/utils/i18n"
+import { DEFAULT_CONFIG, getConfig, resetConfig, saveConfig } from "@/utils/config"
+import { authIssue, languageOptions, useI18n } from "@/utils/i18n"
 import { useAppStore } from "@/utils/store"
 
 export function SettingsPage() {
   const { t, setLanguage } = useI18n()
-  const { reloadLocalMusic, setAllSongStatuses, setNeteaseLoggedIn, songList, loading, isDownloading } = useAppStore()
+  const {
+    reloadLocalMusic,
+    setAllSongStatuses,
+    neteaseAuth: auth,
+    setNeteaseAuth,
+    refreshNeteaseAuthStatus,
+    songList,
+    loading,
+    isDownloading,
+  } = useAppStore()
   const [config, setConfig] = useState(null)
   const [status, setStatus] = useState(null)
   const [ffmpegBusy, setFFmpegBusy] = useState(false)
   const [ffmpegProgress, setFFmpegProgress] = useState(null)
   const ffmpegLock = useRef(false)
-  const [auth, setAuth] = useState(null)
-  const [authBusy, setAuthBusy] = useState(false)
+  const [authBusy, setAuthBusy] = useState(null)
+  // Zero selects SMS. Each new QR attempt remounts the poller.
+  const [qrAttempt, setQrAttempt] = useState(1)
+  const [authProblem, setAuthProblem] = useState(null)
+  const issue = authProblem ?? auth?.error
   const authLock = useRef(false)
   const [phone, setPhone] = useState("")
   const [countrycode, setCountrycode] = useState("86")
@@ -38,7 +53,9 @@ export function SettingsPage() {
         if (active) setConfig((current) => current ?? loaded)
       })
       .catch(() => {
-        if (active) setStatus({ type: "error", message: t("configLoadFailed") })
+        if (!active) return
+        setConfig((current) => current ?? { ...DEFAULT_CONFIG })
+        setStatus({ type: "error", message: t("configLoadFailed") })
       })
     return () => {
       active = false
@@ -46,26 +63,8 @@ export function SettingsPage() {
   }, [t])
 
   useEffect(() => {
-    let active = true
-    invoke("netease_auth_status")
-      .then((result) => {
-        if (active) {
-          const loggedIn = result?.logged_in === true
-          setAuth({ logged_in: loggedIn, nickname: result?.nickname || "" })
-          setNeteaseLoggedIn(loggedIn)
-        }
-      })
-      .catch(() => {
-        if (active) {
-          setAuth({ logged_in: false, nickname: "" })
-          setNeteaseLoggedIn(false)
-          setStatus({ type: "error", message: t("neteaseStatusFailed") })
-        }
-      })
-    return () => {
-      active = false
-    }
-  }, [t, setNeteaseLoggedIn])
+    refreshNeteaseAuthStatus()
+  }, [refreshNeteaseAuthStatus])
 
   useEffect(() => {
     if (captchaCooldown <= 0) return undefined
@@ -77,64 +76,84 @@ export function SettingsPage() {
     loading ||
     isDownloading ||
     ffmpegBusy ||
-    authBusy ||
+    !!authBusy ||
     isSavingConfig ||
     isResettingConfig ||
     isUpdatingDownloadStatus
-  const withAuthLock = async (operation) => {
+  const withAuthLock = async (action, operation) => {
     if (actionBusy || authLock.current || ffmpegLock.current || configActionLock.current) return
     authLock.current = true
-    setAuthBusy(true)
+    setAuthBusy(action)
+    if (action !== "verify") {
+      setStatus(null)
+      setAuthProblem(null)
+    }
     try {
       await operation()
     } finally {
       authLock.current = false
-      setAuthBusy(false)
+      setAuthBusy(null)
     }
   }
   const sendCaptcha = () => {
     if (!phone.trim() || !countrycode.trim() || captchaCooldown > 0 || auth === null) return
-    return withAuthLock(async () => {
+    return withAuthLock("send_sms", async () => {
       try {
         await invoke("netease_send_captcha", { phone: phone.trim(), countrycode: countrycode.trim() })
+        setCaptcha("")
         setCaptchaCooldown(60)
         setStatus({ type: "default", message: t("neteaseCaptchaSent") })
       } catch (error) {
-        const code = safeNeteaseErrorCode(error)
-        setStatus({ type: "error", message: t(code || "neteaseCaptchaSendFailed") })
+        setAuthProblem(authIssue(error, "send_sms"))
       }
     })
   }
+  const signedIn = useCallback(
+    (result) => {
+      setNeteaseAuth(result)
+      setPhone("")
+      setCaptcha("")
+      setStatus({ type: "default", message: t("neteaseLoginSuccess") })
+    },
+    [setNeteaseAuth, t],
+  )
+  const selectLogin = (qr) => {
+    setAuthProblem(null)
+    setStatus(null)
+    setQrAttempt((current) => (qr ? current + 1 : 0))
+  }
   const login = () => {
     if (!phone.trim() || !countrycode.trim() || !captcha.trim() || auth === null) return
-    return withAuthLock(async () => {
+    return withAuthLock("login", async () => {
       try {
         const result = await invoke("netease_login", {
           phone: phone.trim(),
           countrycode: countrycode.trim(),
           captcha: captcha.trim(),
         })
-        if (result?.logged_in !== true) throw new Error("NETEASE_AUTH_FAILED")
-        setAuth({ logged_in: true, nickname: result.nickname || "" })
-        setNeteaseLoggedIn(true)
-        setCaptcha("")
-        setStatus({ type: "default", message: t("neteaseLoginSuccess") })
+        if (result?.logged_in !== true) throw new Error("NETEASE_RESPONSE")
+        signedIn(result)
       } catch (error) {
-        const code = safeNeteaseErrorCode(error)
-        setStatus({ type: "error", message: t(code || "neteaseLoginFailed") })
+        setAuthProblem(authIssue(error, "login"))
       }
     })
   }
   const logout = () =>
-    withAuthLock(async () => {
+    withAuthLock("clear_session", async () => {
       try {
-        await invoke("netease_logout")
-        setAuth({ logged_in: false, nickname: "" })
-        setNeteaseLoggedIn(false)
+        const confirmed = await invoke("netease_logout")
+        setQrAttempt(1)
+        setNeteaseAuth({ logged_in: false })
         setPhone("")
         setCaptcha("")
-        setStatus({ type: "default", message: t("neteaseLogoutSuccess") })
-      } catch {
+        setCaptchaCooldown(0)
+        setStatus(
+          confirmed
+            ? { type: "default", message: t("neteaseLogoutSuccess") }
+            : { type: "warning", message: t("neteaseLocalLogout") },
+        )
+      } catch (error) {
+        setAuthProblem(authIssue(error, "clear_session"))
         setStatus({ type: "error", message: t("neteaseLogoutFailed") })
       }
     })
@@ -258,83 +277,157 @@ export function SettingsPage() {
           <SettingsItem title={t("language")}>
             <Select options={languageOptions} value={config.language} onChange={(value) => change("language", value)} />
           </SettingsItem>
-          <SettingsItem title={t("neteaseAuthTitle")} desc={t("neteaseAuthHint")}>
+          <SettingsItem title={t("neteaseAuthTitle")}>
             <div className="flex flex-col gap-3 w-full">
               <div className="text-sm" role="status" aria-live="polite">
                 {auth === null
                   ? t("loading")
-                  : auth.logged_in
-                    ? `${t("neteaseLoggedIn")}${auth.nickname ? ` · ${auth.nickname}` : ""}`
-                    : t("neteaseLoggedOut")}
+                  : auth.error
+                    ? t("neteaseStatusFailed")
+                    : auth.logged_in
+                      ? `${t("neteaseLoggedIn")}${auth.nickname ? ` · ${auth.nickname}` : ""}`
+                      : t("neteaseLoggedOut")}
               </div>
               {auth !== null &&
-                (auth.logged_in ? (
-                  <Button type="button" disabled={actionBusy} onClick={logout}>
-                    {authBusy ? t("neteaseLoggingOut") : t("neteaseLogout")}
-                  </Button>
+                (auth.logged_in || auth.error ? (
+                  <div className="flex gap-2">
+                    {auth.error && (
+                      <Button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => {
+                          setAuthProblem(null)
+                          setStatus(null)
+                          refreshNeteaseAuthStatus()
+                        }}
+                      >
+                        {t("neteaseRetry")}
+                      </Button>
+                    )}
+                    <Button type="button" disabled={actionBusy} onClick={logout}>
+                      {authBusy === "clear_session" ? t("neteaseLoggingOut") : t("neteaseLogout")}
+                    </Button>
+                  </div>
                 ) : (
                   <>
-                    <div className="flex gap-2 w-full">
-                      <Input
-                        aria-label={t("countryCode")}
-                        inputMode="numeric"
-                        autoComplete="tel-country-code"
-                        value={countrycode}
-                        onInput={(event) => setCountrycode(event.target.value.replace(/\D/g, "").slice(0, 4))}
-                        placeholder="86"
-                        className="w-20 flex-none"
-                        disabled={actionBusy || auth === null}
-                        onKeyDown={(event) => event.key === "Enter" && event.preventDefault()}
-                      />
-                      <Input
-                        aria-label={t("phoneNumber")}
-                        type="tel"
-                        inputMode="tel"
-                        autoComplete="tel-national"
-                        value={phone}
-                        onInput={(event) => setPhone(event.target.value.replace(/[^\d]/g, "").slice(0, 20))}
-                        placeholder={t("phoneNumber")}
-                        disabled={actionBusy || auth === null}
-                        onKeyDown={(event) => event.key === "Enter" && event.preventDefault()}
-                      />
-                      <Button
-                        type="button"
-                        disabled={actionBusy || !phone.trim() || !countrycode.trim() || captchaCooldown > 0}
-                        onClick={sendCaptcha}
-                      >
-                        {authBusy
-                          ? t("neteaseSendingCaptcha")
-                          : captchaCooldown
-                            ? `${t("neteaseResendIn")} ${captchaCooldown}s`
-                            : t("neteaseSendCaptcha")}
-                      </Button>
+                    <div className="flex gap-2">
+                      {[
+                        [true, "authQrTab", QrCode],
+                        [false, "authSmsTab", MessageSquareText],
+                      ].map(([qr, label, Icon]) => (
+                        <Button
+                          type="button"
+                          key={label}
+                          aria-pressed={!!qrAttempt === qr}
+                          disabled={actionBusy}
+                          className={cn(
+                            "h-9 text-sm",
+                            !!qrAttempt === qr && "border-primary bg-primary text-background hover:text-background",
+                          )}
+                          onClick={() => {
+                            if (!!qrAttempt !== qr) selectLogin(qr)
+                          }}
+                        >
+                          <Icon size={16} />
+                          {t(label)}
+                        </Button>
+                      ))}
                     </div>
-                    <div className="flex gap-2 w-full">
-                      <Input
-                        aria-label={t("smsCode")}
-                        inputMode="numeric"
-                        autoComplete="one-time-code"
-                        value={captcha}
-                        onInput={(event) => setCaptcha(event.target.value.replace(/\D/g, "").slice(0, 12))}
-                        placeholder={t("smsCode")}
-                        disabled={actionBusy || auth === null}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") {
-                            event.preventDefault()
-                            login()
-                          }
-                        }}
+                    {qrAttempt ? (
+                      <QrLogin
+                        key={qrAttempt}
+                        disabled={actionBusy}
+                        run={withAuthLock}
+                        onLogin={signedIn}
+                        onRefresh={() => selectLogin(true)}
                       />
-                      <Button
-                        type="button"
-                        disabled={actionBusy || !phone.trim() || !countrycode.trim() || !captcha.trim()}
-                        onClick={login}
-                      >
-                        {authBusy ? t("neteaseLoggingIn") : t("neteaseLogin")}
-                      </Button>
-                    </div>
+                    ) : (
+                      <>
+                        <p className="text-xs text-secondary tracking-wide">{t("neteaseAuthHint")}</p>
+                        <div className="flex gap-2 w-full">
+                          <Input
+                            aria-label={t("countryCode")}
+                            inputMode="numeric"
+                            autoComplete="tel-country-code"
+                            value={countrycode}
+                            onInput={(event) => {
+                              setCountrycode(event.target.value.replace(/\D/g, "").slice(0, 4))
+                              setCaptcha("")
+                              setAuthProblem(null)
+                            }}
+                            placeholder="86"
+                            className="w-20 flex-none"
+                            disabled={actionBusy || auth === null}
+                            onKeyDown={(event) => event.key === "Enter" && event.preventDefault()}
+                          />
+                          <Input
+                            aria-label={t("phoneNumber")}
+                            type="tel"
+                            inputMode="tel"
+                            autoComplete="tel-national"
+                            value={phone}
+                            onInput={(event) => {
+                              setPhone(event.target.value.replace(/\D/g, "").slice(0, 18))
+                              setCaptcha("")
+                              setAuthProblem(null)
+                            }}
+                            placeholder={t("phoneNumber")}
+                            disabled={actionBusy || auth === null}
+                            onKeyDown={(event) => event.key === "Enter" && event.preventDefault()}
+                          />
+                          <Button
+                            type="button"
+                            disabled={actionBusy || !phone.trim() || !countrycode.trim() || captchaCooldown > 0}
+                            onClick={sendCaptcha}
+                          >
+                            {authBusy === "send_sms"
+                              ? t("neteaseSendingCaptcha")
+                              : captchaCooldown
+                                ? `${t("neteaseResendIn")} ${captchaCooldown}s`
+                                : t("neteaseSendCaptcha")}
+                          </Button>
+                        </div>
+                        <div className="flex gap-2 w-full">
+                          <Input
+                            aria-label={t("smsCode")}
+                            inputMode="numeric"
+                            autoComplete="one-time-code"
+                            value={captcha}
+                            onInput={(event) => setCaptcha(event.target.value.replace(/\D/g, "").slice(0, 12))}
+                            placeholder={t("smsCode")}
+                            disabled={actionBusy || auth === null}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter") {
+                                event.preventDefault()
+                                login()
+                              }
+                            }}
+                          />
+                          <Button
+                            type="button"
+                            disabled={actionBusy || !phone.trim() || !countrycode.trim() || !captcha.trim()}
+                            onClick={login}
+                          >
+                            {authBusy === "login" ? t("neteaseLoggingIn") : t("neteaseLogin")}
+                          </Button>
+                        </div>
+                      </>
+                    )}
                   </>
                 ))}
+              {issue && (
+                <AuthProblem
+                  key={issue.stage + issue.code}
+                  issue={issue}
+                  disabled={actionBusy}
+                  run={withAuthLock}
+                  onRetry={issue.stage === "login" && captcha.trim() ? login : undefined}
+                  onVerified={() => {
+                    setAuthProblem(null)
+                    setStatus({ type: "default", message: t("authVerified") })
+                  }}
+                />
+              )}
             </div>
           </SettingsItem>
           <SettingsItem title={t("audioQuality")} desc={t("audioQualityHint")}>

@@ -10,6 +10,8 @@ mod models;
 mod netease;
 mod node_api;
 mod refresh;
+#[cfg(windows)]
+mod startup;
 
 use models::SongDetail;
 
@@ -19,10 +21,18 @@ async fn load_latest_version() -> Result<String, String> {
     api::fetch_latest_version().await.map_err(|e| e.to_string())
 }
 
-// 网易云短信验证码登录状态
+// 网易云登录状态
 #[tauri::command]
-async fn netease_auth_status(app: tauri::AppHandle) -> Result<netease::AuthStatus, String> {
-    netease::auth_status(&app).await.map_err(|e| e.to_string())
+async fn netease_auth_status(app: tauri::AppHandle) -> netease::AuthResult<netease::AuthStatus> {
+    netease::auth_status(&app).await
+}
+
+fn lock_auth(
+    stage: netease::AuthStage,
+) -> netease::AuthResult<tokio::sync::MutexGuard<'static, ()>> {
+    config::SESSION_LOCK
+        .try_lock()
+        .map_err(|_| stage.error("NETEASE_BUSY"))
 }
 
 #[tauri::command]
@@ -30,13 +40,10 @@ async fn netease_send_captcha(
     app: tauri::AppHandle,
     phone: String,
     countrycode: String,
-) -> Result<(), String> {
-    let _guard = config::SESSION_LOCK
-        .try_lock()
-        .map_err(|_| "NETEASE_BUSY".to_string())?;
-    netease::send_captcha(&app, &phone, &countrycode)
-        .await
-        .map_err(|e| e.to_string())
+) -> netease::AuthResult<()> {
+    let _guard = lock_auth(netease::AuthStage::SendSms)?;
+    netease::close_verification(&app);
+    netease::send_captcha(&app, &phone, &countrycode).await
 }
 
 #[tauri::command]
@@ -45,21 +52,89 @@ async fn netease_login(
     phone: String,
     countrycode: String,
     captcha: String,
-) -> Result<netease::AuthStatus, String> {
-    let _guard = config::SESSION_LOCK
-        .try_lock()
-        .map_err(|_| "NETEASE_BUSY".to_string())?;
-    netease::login(&app, &phone, &countrycode, &captcha)
-        .await
-        .map_err(|e| e.to_string())
+) -> netease::AuthResult<netease::AuthStatus> {
+    let _guard = lock_auth(netease::AuthStage::Login)?;
+    netease::close_verification(&app);
+    netease::login(&app, &phone, &countrycode, &captcha).await
 }
 
 #[tauri::command]
-async fn netease_logout(app: tauri::AppHandle) -> Result<(), String> {
-    let _guard = config::SESSION_LOCK
-        .try_lock()
-        .map_err(|_| "NETEASE_BUSY".to_string())?;
-    netease::logout(&app).await.map_err(|e| e.to_string())
+async fn netease_qr_start(app: tauri::AppHandle) -> netease::AuthResult<netease::QrCodeInfo> {
+    let _guard = lock_auth(netease::AuthStage::QrKey)?;
+    netease::close_verification(&app);
+    netease::start_qr(&app).await
+}
+
+#[tauri::command]
+async fn netease_qr_check(
+    app: tauri::AppHandle,
+    id: u32,
+) -> netease::AuthResult<netease::QrStatus> {
+    let _guard = lock_auth(netease::AuthStage::QrCheck)?;
+    netease::close_verification(&app);
+    netease::check_qr(&app, id).await
+}
+
+#[tauri::command]
+async fn netease_qr_cancel(id: u32) {
+    netease::cancel_qr(id).await;
+}
+
+#[tauri::command]
+async fn netease_verify_in_app(app: tauri::AppHandle) -> netease::AuthResult<()> {
+    let _guard = lock_auth(netease::AuthStage::VerifyWindow)?;
+    netease::verify_in_app(&app).await
+}
+
+#[tauri::command]
+async fn netease_close_verification(app: tauri::AppHandle) {
+    netease::close_verification(&app);
+}
+
+#[tauri::command]
+async fn netease_mobile_verification() -> netease::AuthResult<netease::MobileCode> {
+    netease::mobile_verification().await
+}
+
+#[tauri::command]
+async fn netease_open_verification(app: tauri::AppHandle) -> netease::AuthResult<()> {
+    let _guard = lock_auth(netease::AuthStage::VerifyPage)?;
+    netease::open_verification(&app).await
+}
+
+#[tauri::command]
+async fn netease_verification_qr(app: tauri::AppHandle) -> netease::AuthResult<String> {
+    let _guard = lock_auth(netease::AuthStage::VerifyQr)?;
+    netease::verification_qr(&app).await
+}
+
+#[tauri::command]
+async fn netease_verification_status(
+    app: tauri::AppHandle,
+) -> netease::AuthResult<netease::VerificationStatus> {
+    let _guard = lock_auth(netease::AuthStage::VerifyStatus)?;
+    netease::verification_status(&app).await
+}
+
+#[tauri::command]
+async fn netease_logout(app: tauri::AppHandle) -> netease::AuthResult<bool> {
+    let _guard = lock_auth(netease::AuthStage::ClearSession)?;
+    netease::close_verification(&app);
+    netease::logout(&app).await
+}
+
+// Expose typed preferences only. The webview must not open arbitrary stores
+// under app_data_dir, including the private NetEase session.
+#[tauri::command]
+async fn get_app_config(app: tauri::AppHandle) -> Result<models::AppConfig, String> {
+    config::load_app_config(&app)
+        .await
+        .map_err(|_| "CONFIG_LOAD".into())
+}
+
+#[tauri::command]
+fn save_app_config(app: tauri::AppHandle, config: models::AppConfig) -> Result<(), String> {
+    config::save_app_config(&app, config).map_err(|_| "CONFIG_SAVE".into())
 }
 
 // 检查 FFmpeg 版本
@@ -100,9 +175,16 @@ async fn load_local_music(app: tauri::AppHandle) -> Result<Vec<SongDetail>, Stri
 #[tauri::command]
 async fn refresh_music_list(app: tauri::AppHandle) -> Result<Vec<SongDetail>, String> {
     let _guard = config::SESSION_LOCK.lock().await;
-    refresh::refresh_music_data(&app)
-        .await
-        .map_err(|e| e.to_string())
+    refresh::refresh_music_data(&app).await.map_err(|e| {
+        let cause = e.root_cause().to_string();
+        if cause.starts_with("NETEASE_")
+            && cause.bytes().all(|b| b == b'_' || b.is_ascii_uppercase())
+        {
+            cause
+        } else {
+            e.to_string()
+        }
+    })
 }
 
 // 获取封面路径（本地存在则直接返回，不存在则下载）
@@ -225,14 +307,29 @@ async fn set_all_download_status(app: tauri::AppHandle, downloaded: bool) -> Res
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    // Tauri creates configured windows before setup and panics on a WebView2
+    // startup failure. On Windows create the same main window in setup so
+    // we can recover, or show an actionable error in a native dialog.
+    #[cfg(windows)]
+    let context = startup::defer_main(context);
     tauri::Builder::default()
         .manage(download_control::Downloads::default())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_os::init())
         .setup(|_app| {
+            #[cfg(windows)]
+            if !startup::open_main(_app) {
+                _app.handle().exit(1);
+                return Ok(());
+            }
+            if let Ok(base) = netease::storage_dir(_app.handle()) {
+                tauri::async_runtime::spawn_blocking(move || {
+                    node_api::remove_legacy_runtimes(&base)
+                });
+            }
             #[cfg(target_os = "macos")]
             {
                 let menu = menu::create_menu(_app)?;
@@ -245,7 +342,18 @@ pub fn run() {
             netease_auth_status,
             netease_send_captcha,
             netease_login,
+            netease_qr_start,
+            netease_qr_check,
+            netease_qr_cancel,
+            netease_verify_in_app,
+            netease_close_verification,
+            netease_open_verification,
+            netease_mobile_verification,
+            netease_verification_qr,
+            netease_verification_status,
             netease_logout,
+            get_app_config,
+            save_app_config,
             load_local_music,
             refresh_music_list,
             get_cover,
@@ -257,7 +365,12 @@ pub fn run() {
             download_ffmpeg,
             delete_ffmpeg,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
-        .run(|_app, _event| {});
+        .run(|_app, _event| {
+            #[cfg(windows)]
+            if matches!(_event, tauri::RunEvent::Exit) {
+                startup::cleanup(_app);
+            }
+        });
 }

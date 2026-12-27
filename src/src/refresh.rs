@@ -1,8 +1,38 @@
 use crate::api::fetch_all_songs;
 use crate::config::{load_app_config, load_music_data_for, save_music_data_for};
 use crate::models::SongDetail;
-use anyhow::{Context, Result};
+use anyhow::{Result, anyhow};
 use std::collections::HashMap;
+
+fn restore_local_metadata(songs: &mut [SongDetail], old: &HashMap<String, SongDetail>) {
+    // A track may have its own release date. Only reuse an album date if
+    // cached tracks agree, and never overwrite a fresh upstream date.
+    let mut dates = HashMap::new();
+    for song in old.values() {
+        if song.album_id.is_empty()
+            || chrono::NaiveDate::parse_from_str(&song.publish, "%Y-%m-%d").is_err()
+        {
+            continue;
+        }
+        let date = Some(song.publish.as_str());
+        let cached = dates.entry(song.album_id.as_str()).or_insert(date);
+        if *cached != date {
+            *cached = None;
+        }
+    }
+    for song in songs {
+        if let Some(previous) = old.get(&song.id) {
+            song.download = previous.download;
+            song.downloaded_quality
+                .clone_from(&previous.downloaded_quality);
+        }
+        if song.publish.is_empty()
+            && let Some(Some(date)) = dates.get(song.album_id.as_str())
+        {
+            song.publish = (*date).to_owned();
+        }
+    }
+}
 
 pub async fn refresh_music_data(app: &tauri::AppHandle) -> Result<Vec<SongDetail>> {
     let config = load_app_config(app).await?;
@@ -13,51 +43,22 @@ pub async fn refresh_music_data(app: &tauri::AppHandle) -> Result<Vec<SongDetail
         .collect();
 
     // Fetch fully before writing so upstream errors never replace a good local cache.
-    let remote = fetch_all_songs(app, &config.netease_artist_id).await?;
-    anyhow::ensure!(!remote.is_empty(), "网易云未返回歌曲，保留现有曲库");
-    let mut songs: Vec<SongDetail> = remote
-        .into_iter()
-        .map(|mut song| {
-            if let Some(previous) = old.get(&song.id) {
-                song.download = previous.download;
-                song.downloaded_quality = previous.downloaded_quality.clone();
-            }
-            song
-        })
-        .collect();
+    let catalog = crate::netease::Catalog::open(app).await?;
+    let mut songs = fetch_all_songs(&catalog, &config.netease_artist_id).await?;
+    restore_local_metadata(&mut songs, &old);
     let mut album_dates = HashMap::new();
     for song in songs.iter().filter(|song| song.publish.is_empty()) {
         if album_dates.contains_key(&song.album_id) {
             continue;
         }
-        let response = crate::node_api::call(
-            app,
-            "album",
-            serde_json::json!({"id": song.album_id, "cookie": ""}),
-        )
-        .await?;
-        anyhow::ensure!(
-            response.body["code"] == 200,
-            "获取专辑发行日期失败，请重新刷新目录"
-        );
-        let date = response
-            .body
-            .pointer("/album/publishTime")
-            .and_then(serde_json::Value::as_i64)
-            .filter(|value| *value > 0)
-            .and_then(chrono::DateTime::from_timestamp_millis)
-            .map(|date| {
-                date.with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
-                    .format("%Y-%m-%d")
-                    .to_string()
-            });
+        let date = catalog.album_date(&song.album_id).await?;
         album_dates.insert(song.album_id.clone(), date);
     }
     for song in &mut songs {
-        if song.publish.is_empty() {
-            if let Some(Some(date)) = album_dates.get(&song.album_id) {
-                song.publish = date.clone();
-            }
+        if song.publish.is_empty()
+            && let Some(Some(date)) = album_dates.get(&song.album_id)
+        {
+            song.publish.clone_from(date);
         }
     }
     songs.sort_by(|a, b| {
@@ -70,7 +71,7 @@ pub async fn refresh_music_data(app: &tauri::AppHandle) -> Result<Vec<SongDetail
     });
     save_music_data_for(app, &config, &songs)
         .await
-        .context("保存网易云曲库失败")?;
+        .map_err(|_| anyhow!("NETEASE_CATALOG_SAVE"))?;
     Ok(songs)
 }
 
@@ -97,16 +98,39 @@ mod tests {
             SongDetail {
                 id: "100".into(),
                 download: true,
+                downloaded_quality: "hires".into(),
                 ..Default::default()
             },
         )]);
-        for song in &mut fresh {
-            if let Some(previous) = old.get(&song.id) {
-                song.download = previous.download;
-                song.downloaded_quality = previous.downloaded_quality.clone();
-            }
-        }
+        restore_local_metadata(&mut fresh, &old);
         assert!(fresh[0].download);
+        assert_eq!(fresh[0].downloaded_quality, "hires");
         assert!(!fresh[1].download);
+    }
+
+    #[test]
+    fn reuse_dates_only_for_matching_unambiguous_albums() {
+        let song = |album: &str, date: &str| SongDetail {
+            album_id: album.into(),
+            publish: date.into(),
+            ..Default::default()
+        };
+        let old = HashMap::from([
+            ("1".into(), song("11", "2026-10-10")),
+            ("2".into(), song("22", "2026-11-12")),
+            ("3".into(), song("22", "2026-11-13")),
+            ("4".into(), song("33", "broken")),
+        ]);
+        let mut songs = vec![
+            song("11", ""),
+            song("11", "2026-12-01"),
+            song("22", ""),
+            song("33", ""),
+            song("44", ""),
+        ];
+        restore_local_metadata(&mut songs, &old);
+        assert_eq!(songs[0].publish, "2026-10-10");
+        assert_eq!(songs[1].publish, "2026-12-01");
+        assert!(songs[2..].iter().all(|s| s.publish.is_empty()));
     }
 }

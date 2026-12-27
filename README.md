@@ -27,8 +27,12 @@
 
 在 [Release](https://github.com/wiseCirno/metal-scar-downloader/releases/latest) 页面下载最新版本
 
-Windows 便携版解压后可以直接运行可执行文件，但需要 WebView2
-运行时，启动时若提示缺少组件，可在 [这里](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2) 下载安装
+Windows x64 提供两种版本，任选其一即可。
+
+- **MSI 安装版**　双击 `.msi`，按安装向导完成安装。发布者为 `wiseCirno`。
+- **ZIP 便携版**　将 `.zip` 解压到本机可写的文件夹，运行 `铁痕电台下载器.exe`。
+
+两种版本共用当前 Windows 用户的设置、登录状态和本地曲库。如提示缺少 WebView2，请安装 [WebView2 运行时](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2)。
 
 macOS 打开后将应用拖入“应用程序”即可。首次打开若提示开发者未验证，可在“系统设置 → 隐私与安全性”中允许打开
 
@@ -37,6 +41,16 @@ Linux 提供 x64 AppImage、deb 和 rpm，AppImage 添加执行权限后即可�
 ## 配置
 
 下载歌曲前，在设置中选择下载路径、登录网易云音乐账号，并安装 FFmpeg 工具
+
+登录成功后，会话保存在应用数据目录的 `netease/session.json`。Windows 使用当前用户的 DPAPI 加密，macOS 和 Linux 将文件权限限制为仅当前用户可读写。请勿分享此文件。
+
+未登录时，打开「设置 → 网易云音乐账号」会默认显示登录二维码。用已登录的网易云音乐 App「扫一扫」扫码，在手机上确认。电脑会自动检查结果。登录码失效时点「刷新二维码」。也可以选择「短信登录」。
+
+如果网易云返回 `-462`，扫码状态检查会暂停。点「应用内验证」打开网易云安全验证页，按提示手动完成验证。如果页面只显示「打开网易云音乐」，请选择「用手机打开验证页」，用手机相机扫描验证二维码。完成后回到电脑，扫码登录点「继续检查登录」，短信登录点「已完成验证，重试登录」。仅在验证码过期后重新获取。
+
+登录失败时，设置页会显示失败步骤、接口和网易云返回码（如有）。如果网易云要求安全验证，请使用页面提供的验证入口，完成后回到设置页重试。如需反馈，请点击「复制诊断信息」。请勿分享验证码、验证链接、二维码或会话文件。
+
+无法验证登录状态时，可在设置中重试或退出登录。退出会先清除本机凭据，若网易云未确认远端退出，界面会单独提示。
 
 Windows 支持一键下载安装 FFmpeg
 
@@ -134,7 +148,7 @@ Emby, Jellyfin 就只认 `;` 分隔，所以默认选项就是这个了
 
 [nuthx/siren-downloader](https://github.com/nuthx/siren-downloader)
 
-[NeteaseCloudMusicApiEnhanced](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced)
+[NeteaseCloudMusicApi](https://www.npmjs.com/package/NeteaseCloudMusicApi)
 
 ### 基础框架
 
@@ -156,6 +170,7 @@ Emby, Jellyfin 就只认 `;` 分隔，所以默认选项就是这个了
 ```sh
 pnpm install --frozen-lockfile
 pnpm run build
+node --test scripts/netease-api.test.cjs
 cargo test --manifest-path src/Cargo.toml --lib
 pnpm exec tauri build --config src/tauri.conf.json
 ```
@@ -166,23 +181,23 @@ pnpm exec tauri build --config src/tauri.conf.json
 升级网易云音乐 API 依赖时，更新独立清单和锁文件：
 
 ```sh
-npm install --prefix runtime/netease-api --save-exact @neteasecloudmusicapienhanced/api@<version> --ignore-scripts
+npm install --prefix runtime/netease-api --save-exact NeteaseCloudMusicApi@4.34.1 --ignore-scripts
 ```
 
 之后执行 `pnpm run build` 或 `pnpm dev`，即可按新版本准备运行资源
 
 ### 自动构建与发行
 
-提交到 `main`、向 `main` 发起 PR，或在 Actions 页面手动运行 Build，都会生成 Windows x64、macOS Apple Silicon 和 Linux
+提交到 `main`、向 `main` 发起 PR，或在 Actions 页面手动运行 Build，都会生成 Windows x64（MSI、ZIP）、macOS Apple Silicon 和 Linux
 x64（AppImage、deb、rpm）安装包。测试包可在对应 Actions 运行页面的 Artifacts 中下载
 
 正式发行时，先统一 `package.json`、`src/Cargo.toml` 和 `src/Cargo.lock` 中本应用的版本，再推送对应标签，例如当前版本使用
-`v0.1.2`。标签必须与应用版本一致；所有平台构建及检查通过后，会自动创建 GitHub Release 并上传安装包和统一的 `SHA256SUMS.txt`
+`v0.1.3`。标签必须与应用版本一致；所有平台构建及检查通过后，会自动创建 GitHub Release 并上传安装包和统一的 `SHA256SUMS.txt`
 校验文件
 
 ```sh
-git tag v0.1.2
-git push origin v0.1.2
+git tag v0.1.3
+git push origin v0.1.3
 ```
 
 构建脚本与 `runtime/netease-api` 中的依赖清单、锁文件均需提交到 Git，生成的依赖和运行资源由 CI 自动准备

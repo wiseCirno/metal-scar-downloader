@@ -27,9 +27,13 @@
 
 [Release](https://github.com/wiseCirno/metal-scar-downloader/releases/latest) ページから最新版をダウンロードしてください。
 
-Windows ポータブル版は展開後、そのまま実行ファイルを起動できます。WebView2
-ランタイムが必要です。コンポーネントが見つからないというメッセージが表示された場合は、[こちら](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2)
-からダウンロードしてインストールしてください。
+Windows x64 では次のいずれかを選んでください。
+
+- **MSI インストーラー**　`.msi` をダブルクリックし、ウィザードに従ってインストールします。発行元は `wiseCirno` です。
+- **ZIP ポータブル版**　書き込み可能なローカルフォルダーに `.zip` を展開し、`铁痕电台下载器.exe` を起動します。
+
+どちらも同じ Windows ユーザーの設定、ログイン状態、ローカルの楽曲リストを共有します。
+WebView2 が見つからない場合は [WebView2 ランタイム](https://developer.microsoft.com/ja-jp/microsoft-edge/webview2) をインストールしてください。
 
 macOS
 では、アプリを「アプリケーション」フォルダにドラッグしてください。初回起動時に開発元を検証できないという警告が表示された場合は、「システム設定 →
@@ -40,6 +44,16 @@ Linux 版は x64 AppImage、deb、rpm を提供しています。AppImage は実
 ## 設定
 
 曲をダウンロードする前に、設定で保存先を選択し、NetEase Cloud Music アカウントにログインして、FFmpeg をインストールしてください。
+
+ログイン後、セッションはアプリのデータフォルダー内の `netease/session.json` に保存されます。Windows では現在のユーザーの DPAPI で暗号化し、macOS と Linux では現在のユーザーだけに読み書きを許可します。このファイルは共有しないでください。
+
+未ログイン時は設定にログイン用 QR コードが自動で表示されます。ログイン済みの NetEase アプリで読み取って承認してください。PC で結果が自動確認されます。期限切れの場合は「QR コードを更新」を選びます。「SMS ログイン」も利用できます。
+
+`-462` が返ると自動確認は停止します。「アプリ内で認証」で指示に従い、手動で認証してください。アプリの起動しか表示されない場合は「スマホで認証」を選び、スマホのカメラで認証用 QR コードを読み取ります。完了後は「ログイン確認を再開」、SMS の場合は「認証後にログインを再試行」を選びます。
+
+ログインに失敗すると、設定画面に処理の段階と、取得できた場合は API と応答コードが表示されます。追加認証が必要な場合は、画面の案内に従って認証後に再試行してください。報告には「診断情報をコピー」を使用し、SMS コード、認証用 URL、QR コード、セッションファイルは共有しないでください。
+
+ログイン状態を確認できない場合は、設定から再試行またはログアウトできます。ログアウト時には端末の認証情報を先に削除します。サーバーでのログアウトを確認できない場合はその旨が表示されます。
 
 Windows では FFmpeg をワンクリックでダウンロード・インストールできます。
 
@@ -142,7 +156,7 @@ Emby、Jellyfin は `;` 区切りのみを認識するため、デフォルト�
 
 [nuthx/siren-downloader](https://github.com/nuthx/siren-downloader)
 
-[NeteaseCloudMusicApiEnhanced](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced)
+[NeteaseCloudMusicApi](https://www.npmjs.com/package/NeteaseCloudMusicApi)
 
 ### 基盤フレームワーク
 
@@ -165,6 +179,7 @@ Rust、[Tauri のシステム依存関係](https://v2.tauri.app/start/prerequisi
 ```sh
 pnpm install --frozen-lockfile
 pnpm run build
+node --test scripts/netease-api.test.cjs
 cargo test --manifest-path src/Cargo.toml --lib
 pnpm exec tauri build --config src/tauri.conf.json
 ```
@@ -175,24 +190,24 @@ SHA-256 マニフェストでランタイムを検証します。実行リソー
 NetEase Cloud Music API の依存バージョンを更新する場合は、専用のマニフェストとロックファイルを更新してください。
 
 ```sh
-npm install --prefix runtime/netease-api --save-exact @neteasecloudmusicapienhanced/api@<version> --ignore-scripts
+npm install --prefix runtime/netease-api --save-exact NeteaseCloudMusicApi@4.34.1 --ignore-scripts
 ```
 
 その後、`pnpm run build` または `pnpm dev` を実行すると、新しいバージョンに合わせて実行リソースが準備されます。
 
 ### 自動ビルドとリリース
 
-`main` への push、`main` を対象とする PR、または Actions ページから Build を手動実行すると、Windows x64、macOS Apple
+`main` への push、`main` を対象とする PR、または Actions ページから Build を手動実行すると、Windows x64（MSI、ZIP）、macOS Apple
 Silicon、Linux x64（AppImage、deb、rpm）のパッケージが生成されます。テスト用パッケージは該当する Actions 実行ページの
 Artifacts からダウンロードできます。
 
 正式リリースでは、`package.json`、`src/Cargo.toml`、`src/Cargo.lock` に記載されたアプリのバージョンを一致させてから、対応するタグを
-push してください。現在のバージョンなら `v0.1.2` です。タグはアプリのバージョンと一致する必要があります。すべてのプラットフォームのビルドとチェックに成功すると、GitHub
+push してください。現在のバージョンなら `v0.1.3` です。タグはアプリのバージョンと一致する必要があります。すべてのプラットフォームのビルドとチェックに成功すると、GitHub
 Release が自動作成され、パッケージと統合版の `SHA256SUMS.txt` がアップロードされます。
 
 ```sh
-git tag v0.1.2
-git push origin v0.1.2
+git tag v0.1.3
+git push origin v0.1.3
 ```
 
 ビルドスクリプトと `runtime/netease-api` の依存マニフェストおよびロックファイルは Git にコミットしてください。依存パッケージと実行リソースは

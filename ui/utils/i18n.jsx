@@ -1,15 +1,21 @@
 import { createContext, useContext, useEffect, useMemo, useState } from "react"
 import { artistTagMessages } from "@/utils/artist-tag-messages"
+import { authMessages } from "@/utils/auth-messages"
 import { getConfig } from "@/utils/config"
 import { featureMessages } from "@/utils/feature-messages"
 
 const safeNeteaseErrorCodes = new Set([
+  ...Object.keys(authMessages).filter((key) => key.startsWith("NETEASE_")),
   "NETEASE_PHONE_INVALID",
   "NETEASE_CAPTCHA_SEND_FAILED",
   "NETEASE_CAPTCHA_INVALID",
   "NETEASE_RISK_CONTROL",
   "NETEASE_BUSY",
   "NETEASE_NETWORK",
+  "NETEASE_PERMISSION",
+  "NETEASE_STORAGE",
+  "NETEASE_SESSION",
+  "NETEASE_RESPONSE",
   "NETEASE_API_UNAVAILABLE",
   "NETEASE_SOURCE_PREVIEW",
   "NETEASE_AUTH_FAILED",
@@ -28,9 +34,25 @@ const safeNeteaseErrorCodes = new Set([
 ])
 
 export function safeNeteaseErrorCode(error) {
+  if (safeNeteaseErrorCodes.has(error?.code)) return error.code
   const text = typeof error === "string" ? error : error instanceof Error ? error.message : ""
   const code = text.match(/NETEASE_[A-Z_]+/)?.[0]
   return safeNeteaseErrorCodes.has(code) ? code : null
+}
+
+// IPC errors are untrusted. Keep only fixed identifiers and bounded numeric
+// service codes, including when an older backend rejects with a string.
+export function authIssue(error, fallbackStage) {
+  const stage = Object.hasOwn(authMessages, `authStage_${error?.stage}`) ? error.stage : fallbackStage
+  const code = safeNeteaseErrorCode(error) || "NETEASE_AUTH_INTERNAL"
+  const upstream = error?.upstream_code
+  return {
+    code,
+    stage,
+    upstream: Number.isInteger(upstream) && Math.abs(upstream) <= 99999 ? upstream : null,
+    verification: code === "NETEASE_VERIFICATION_REQUIRED" && error?.verification_available === true,
+    page: code === "NETEASE_VERIFICATION_REQUIRED" && error?.verification_page === true,
+  }
 }
 
 const locales = ["zh-Hans", "zh-Hant", "en", "ja", "ko"]
@@ -102,11 +124,12 @@ const messages = {
     neteaseLogoutFailed: "退出登录失败，请稍后重试。",
     NETEASE_PHONE_INVALID: "手机号或国家区号无效。",
     NETEASE_CAPTCHA_SEND_FAILED: "短信发送失败，请检查手机号、网络或平台限制。",
-    NETEASE_CAPTCHA_INVALID: "验证码无效或已过期，请重新获取。",
-    NETEASE_RISK_CONTROL: "平台要求额外验证或暂时限制了此操作，请按平台提示处理后重试。",
+    NETEASE_CAPTCHA_INVALID: "验证码无效，请核对最近收到的短信。",
+    NETEASE_RISK_CONTROL:
+      "网易云触发了风控（请求过于频繁、IP 高频或需要额外验证）。请等待几分钟，不要重复登录；已登录时请直接重试下载。",
     NETEASE_BUSY: "当前有下载或刷新任务，完成后再更改登录状态。",
     NETEASE_NETWORK: "无法连接网易云音乐服务，请检查网络后重试。",
-    NETEASE_AUTH_FAILED: "登录验证失败，请核对验证码并按平台提示完成验证。",
+    NETEASE_AUTH_FAILED: "网易云未接受本次登录，未保存新凭据。请在官方客户端检查登录提示。",
     ffmpegTitle: "FFmpeg 管理",
     ffmpegHint: "用于转换音频格式和压缩封面图片，使用前请确保已正确安装。",
     ffmpegInstall: "下载 FFmpeg",
@@ -237,11 +260,12 @@ const messages = {
     neteaseLogoutFailed: "登出失敗，請稍後重試。",
     NETEASE_PHONE_INVALID: "手機號碼或國家區碼無效。",
     NETEASE_CAPTCHA_SEND_FAILED: "簡訊傳送失敗，請檢查手機號碼、網路或平台限制。",
-    NETEASE_CAPTCHA_INVALID: "驗證碼無效或已過期，請重新取得。",
-    NETEASE_RISK_CONTROL: "平台要求額外驗證或暫時限制此操作，請依平台提示處理後重試。",
+    NETEASE_CAPTCHA_INVALID: "驗證碼無效，請核對最新收到的簡訊。",
+    NETEASE_RISK_CONTROL:
+      "網易雲觸發了風控（請求過於頻繁、IP 高頻或需要額外驗證）。請等待幾分鐘，不要重複登入；已登入時請直接重試下載。",
     NETEASE_BUSY: "目前有下載或重新整理工作，完成後再變更登入狀態。",
     NETEASE_NETWORK: "無法連線網易雲音樂服務，請檢查網路後重試。",
-    NETEASE_AUTH_FAILED: "登入驗證失敗，請核對驗證碼並依平台提示完成驗證。",
+    NETEASE_AUTH_FAILED: "網易雲未接受本次登入，未儲存新憑證。請在官方用戶端檢查登入提示。",
     ffmpegTitle: "FFmpeg 管理",
     ffmpegHint: "用於轉換音訊格式和壓縮封面圖片，使用前請確保已正確安裝。",
     ffmpegInstall: "下載 FFmpeg",
@@ -376,12 +400,12 @@ const messages = {
     neteaseLogoutFailed: "Could not sign out. Try again later.",
     NETEASE_PHONE_INVALID: "The phone number or country code is invalid.",
     NETEASE_CAPTCHA_SEND_FAILED: "SMS delivery failed. Check the number, connection, or platform restrictions.",
-    NETEASE_CAPTCHA_INVALID: "The verification code is invalid or expired. Request a new one.",
+    NETEASE_CAPTCHA_INVALID: "Invalid code. Check the latest text message.",
     NETEASE_RISK_CONTROL:
-      "The platform requires additional verification or temporarily restricted this action. Follow its prompts and retry.",
+      "NetEase risk control was triggered (too many requests, a high-frequency IP, or extra verification). Wait a few minutes and do not sign in again; if you are already signed in, retry the download.",
     NETEASE_BUSY: "A download or refresh is active. Wait until it finishes before changing sign-in state.",
     NETEASE_NETWORK: "Could not connect to NetEase Cloud Music. Check the connection and retry.",
-    NETEASE_AUTH_FAILED: "Sign-in verification failed. Check the code and follow any platform prompts.",
+    NETEASE_AUTH_FAILED: "NetEase declined sign-in. No new credentials were saved. Check the official app for prompts.",
     ffmpegTitle: "FFmpeg management",
     ffmpegHint:
       "Used to convert audio formats and compress cover images. Make sure FFmpeg is correctly installed before use.",
@@ -517,12 +541,13 @@ const messages = {
     neteaseLogoutFailed: "ログアウトできませんでした。後でもう一度お試しください。",
     NETEASE_PHONE_INVALID: "電話番号または国番号が無効です。",
     NETEASE_CAPTCHA_SEND_FAILED: "SMS を送信できません。番号、ネットワーク、プラットフォーム制限を確認してください。",
-    NETEASE_CAPTCHA_INVALID: "認証コードが無効または期限切れです。新しいコードを取得してください。",
+    NETEASE_CAPTCHA_INVALID: "最新の SMS コードを確認してください。",
     NETEASE_RISK_CONTROL:
-      "追加認証が必要か、この操作が一時的に制限されています。プラットフォームの案内に従ってください。",
+      "NetEase の風控が発生しました（リクエスト過多、IP の高頻度、または追加認証）。数分待って再ログインせず、ログイン済みならダウンロードを再試行してください。",
     NETEASE_BUSY: "ダウンロードまたは更新中です。完了後にログイン状態を変更してください。",
     NETEASE_NETWORK: "サービスに接続できません。ネットワークを確認してください。",
-    NETEASE_AUTH_FAILED: "認証に失敗しました。コードを確認し、プラットフォームの案内に従ってください。",
+    NETEASE_AUTH_FAILED:
+      "ログインが承認されませんでした。新しい情報は保存されていません。公式アプリを確認してください。",
     ffmpegTitle: "FFmpeg 管理",
     ffmpegHint:
       "音声形式の変換とカバー画像の圧縮に使用します。使用前に正しくインストールされていることを確認してください。",
@@ -655,11 +680,12 @@ const messages = {
     neteaseLogoutFailed: "로그아웃하지 못했습니다. 나중에 다시 시도하세요.",
     NETEASE_PHONE_INVALID: "전화번호 또는 국가 코드가 올바르지 않습니다.",
     NETEASE_CAPTCHA_SEND_FAILED: "SMS 전송 실패. 번호, 네트워크 또는 플랫폼 제한을 확인하세요.",
-    NETEASE_CAPTCHA_INVALID: "인증 코드가 잘못되었거나 만료되었습니다. 새 코드를 요청하세요.",
-    NETEASE_RISK_CONTROL: "플랫폼에서 추가 인증을 요구하거나 작업을 일시 제한했습니다. 안내에 따라 다시 시도하세요.",
+    NETEASE_CAPTCHA_INVALID: "최근 문자로 받은 인증번호를 확인하세요.",
+    NETEASE_RISK_CONTROL:
+      "NetEase 위험 통제가 발생했습니다(요청이 너무 잦거나 IP 빈도가 높거나 추가 인증이 필요). 몇 분 기다린 뒤 다시 로그인하지 말고, 이미 로그인되어 있으면 다운로드를 다시 시도하세요.",
     NETEASE_BUSY: "다운로드 또는 새로고침 중입니다. 완료 후 로그인 상태를 변경하세요.",
     NETEASE_NETWORK: "서비스에 연결할 수 없습니다. 네트워크를 확인하세요.",
-    NETEASE_AUTH_FAILED: "인증 실패. 코드를 확인하고 플랫폼 안내를 따르세요.",
+    NETEASE_AUTH_FAILED: "NetEase에서 로그인을 거부했습니다. 새 정보는 저장되지 않았습니다. 공식 앱을 확인하세요.",
     ffmpegTitle: "FFmpeg 관리",
     ffmpegHint: "오디오 형식 변환과 커버 이미지 압축에 사용합니다. 사용 전에 올바르게 설치되어 있는지 확인하세요.",
     ffmpegInstall: "FFmpeg 다운로드",
@@ -763,11 +789,11 @@ const downloadErrorMessages = [
 ]
 
 const apiUnavailableMessages = [
-  "无法启动内置网易云 API，请使用包含 netease-api 资源目录的完整程序包。",
-  "無法啟動內建網易雲 API，請使用含 netease-api 資源目錄的完整程式套件。",
-  "The bundled NetEase API could not start. Use the complete application package including the netease-api resources.",
-  "内蔵 NetEase API を起動できません。netease-api リソースを含む完全なアプリを使用してください。",
-  "내장 NetEase API를 시작할 수 없습니다. netease-api 리소스가 포함된 전체 앱 패키지를 사용하세요.",
+  "无法启动内置网易云 API，请检查应用数据目录权限或重新下载程序。",
+  "無法啟動內建網易雲 API，請檢查應用程式資料夾權限或重新下載程式。",
+  "The embedded NetEase API could not start. Check app data permissions or download the application again.",
+  "内蔵 API を起動できません。アプリのデータフォルダーの権限を確認するか、再ダウンロードしてください。",
+  "내장 API를 시작할 수 없습니다. 앱 데이터 폴더 권한을 확인하거나 앱을 다시 다운로드하세요.",
 ]
 const previewSourceMessages = [
   "平台只返回了试听音源，已停止下载。",
@@ -885,6 +911,10 @@ locales.forEach((locale, index) => {
     "무손실 (SQ, VIP 필요)",
   ][index]
   messages[locale].qualityExhigh = ["极高 (HQ)", "極高 (HQ)", "High (HQ)", "最高音質 (HQ)", "고음질 (HQ)"][index]
+  messages[locale].qualityHiresShort = "Hi-Res"
+  messages[locale].qualityLosslessShort = "SQ"
+  messages[locale].qualityExhighShort = "HQ"
+  messages[locale].qualityStandardShort = ["标准", "標準", "Standard", "標準", "표준"][index]
   messages[locale].qualityAttempt = [
     "正在尝试 {title} · {quality}",
     "正在嘗試 {title} · {quality}",
@@ -901,10 +931,43 @@ locales.forEach((locale, index) => {
     NETEASE_OUTPUT_EXISTS: exists,
     NETEASE_FILE_IO: io,
   })
-  messages[locale].NETEASE_API_UNAVAILABLE =
-    index < 2
-      ? "无法启动内置网易云 API，请检查应用数据目录权限或重新下载程序。"
-      : "The embedded API could not start. Check app-data permissions or download the application again."
+  for (const [key, values] of Object.entries(authMessages)) messages[locale][key] = values[index]
+  messages[locale].neteaseRetry = ["重试", "重試", "Retry", "再試行", "다시 시도"][index]
+  messages[locale].neteaseLocalLogout = [
+    "已清除本机登录信息，未能确认网易云服务器已退出登录。",
+    "已清除本機登入資訊，無法確認網易雲伺服器是否已登出。",
+    "Local credentials were cleared. NetEase could not confirm sign-out.",
+    "端末のログイン情報を削除しました。サーバーでのログアウトは確認できませんでした。",
+    "기기의 로그인 정보를 삭제했습니다. 서버에서 로그아웃되었는지 확인할 수 없습니다.",
+  ][index]
+  messages[locale].NETEASE_STORAGE = [
+    "无法读写本机登录信息，请检查数据目录或退出登录后重试。",
+    "無法讀寫本機登入資訊，請檢查資料夾或登出後重試。",
+    "Cannot read or write local credentials. Check the app data folder or sign out and retry.",
+    "ログイン情報を読み書きできません。データフォルダーを確認するか、ログアウトして再試行してください。",
+    "로그인 정보를 읽거나 쓸 수 없습니다. 앱 데이터 폴더를 확인하거나 로그아웃 후 다시 시도하세요.",
+  ][index]
+  messages[locale].NETEASE_PERMISSION = [
+    "登录信息目录权限异常，请检查应用数据目录的访问权限。",
+    "登入資訊資料夾權限異常，請檢查應用程式資料夾的存取權限。",
+    "Check access permissions on the app's credentials folder.",
+    "アプリのログイン情報フォルダーのアクセス権限を確認してください。",
+    "앱 로그인 정보 폴더의 접근 권한을 확인하세요.",
+  ][index]
+  messages[locale].NETEASE_SESSION = [
+    "未取得有效登录凭据，请重新登录。",
+    "未取得有效登入憑證，請重新登入。",
+    "No valid session was received. Sign in again.",
+    "有効なログイン情報を取得できませんでした。再度ログインしてください。",
+    "유효한 로그인 정보를 받지 못했습니다. 다시 로그인하세요.",
+  ][index]
+  messages[locale].NETEASE_RESPONSE = [
+    "网易云返回的数据异常，请稍后重试。",
+    "網易雲回傳的資料異常，請稍後重試。",
+    "Unexpected response from NetEase. Try again later.",
+    "サーバーの応答が不正です。後でもう一度お試しください。",
+    "서버 응답이 올바르지 않습니다. 나중에 다시 시도하세요.",
+  ][index]
 })
 
 for (const [locale, values] of Object.entries(featureMessages)) Object.assign(messages[locale], values)
