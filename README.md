@@ -191,6 +191,8 @@ npm install --prefix runtime/netease-api --save-exact NeteaseCloudMusicApi@4.34.
 提交到 `main`、向 `main` 发起 PR，或在 Actions 页面手动运行 Build，都会生成 Windows x64（MSI、ZIP）、macOS Apple Silicon 和 Linux
 x64（AppImage、deb、rpm）安装包。测试包可在对应 Actions 运行页面的 Artifacts 中下载
 
+macOS 版默认使用 macOS 26 Intel 构建机交叉编译。发布前会挂载 DMG，校验版本、主程序和内置 Node 的 ARM64 架构，并在 Intel 主机上运行测试。如需在 Apple Silicon 上直接构建和测试，请手动运行 Build 并勾选 `native_macos`。
+
 正式发行时，先统一 `package.json`、`src/Cargo.toml` 和 `src/Cargo.lock` 中本应用的版本，再推送对应标签，例如当前版本使用
 `v0.1.3`。标签必须与应用版本一致；所有平台构建及检查通过后，会自动创建 GitHub Release 并上传安装包和统一的 `SHA256SUMS.txt`
 校验文件

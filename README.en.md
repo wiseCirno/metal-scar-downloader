@@ -229,6 +229,8 @@ Pushing to `main`, opening a pull request targeting `main`, or manually running 
 packages for Windows x64 (MSI and ZIP), macOS Apple Silicon, and Linux x64 (AppImage, deb, and rpm). Test packages can be downloaded
 from Artifacts on the corresponding Actions run page.
 
+The macOS job cross-compiles on a macOS 26 Intel runner. It mounts the DMG, checks the version and ARM64 architecture of the app and embedded Node, and runs tests on the Intel host. To build and test directly on Apple Silicon, run Build manually with `native_macos` enabled.
+
 For an official release, first synchronize the application's version in `package.json`, `src/Cargo.toml`, and
 `src/Cargo.lock`, then push the corresponding tag—for example, `v0.1.3` for the current version. The tag must match the
 application version. Once all platform builds and checks pass, a GitHub Release is created automatically with the

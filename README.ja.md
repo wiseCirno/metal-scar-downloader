@@ -201,6 +201,8 @@ npm install --prefix runtime/netease-api --save-exact NeteaseCloudMusicApi@4.34.
 Silicon、Linux x64（AppImage、deb、rpm）のパッケージが生成されます。テスト用パッケージは該当する Actions 実行ページの
 Artifacts からダウンロードできます。
 
+macOS 版は通常 macOS 26 の Intel ランナーでクロスコンパイルします。DMG をマウントしてバージョンとアプリ本体・内蔵 Node の ARM64 アーキテクチャを確認し、Intel ホストでテストします。Apple Silicon 上で直接ビルド・テストする場合は、Build を手動で実行し、`native_macos` を有効にしてください。
+
 正式リリースでは、`package.json`、`src/Cargo.toml`、`src/Cargo.lock` に記載されたアプリのバージョンを一致させてから、対応するタグを
 push してください。現在のバージョンなら `v0.1.3` です。タグはアプリのバージョンと一致する必要があります。すべてのプラットフォームのビルドとチェックに成功すると、GitHub
 Release が自動作成され、パッケージと統合版の `SHA256SUMS.txt` がアップロードされます。

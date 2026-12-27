@@ -7,6 +7,11 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      native_macos:
+        description: Build and run tests directly on Apple Silicon (subject to runner availability)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,7 +50,7 @@ jobs:
             bundles: --bundles msi
             format: windows
           - name: macOS Apple Silicon
-            os: macos-26
+            os: ${{ inputs.native_macos && 'macos-26' || 'macos-26-intel' }}
             target: aarch64-apple-darwin
             config: src/tauri.conf.json
             bundles: --bundles dmg
@@ -98,14 +103,32 @@ jobs:
         run: pnpm exec tauri build --config ${{ matrix.config }} --target ${{ matrix.target }} ${{ matrix.bundles }}
       - name: Check bundled NetEase endpoint and session contracts
         run: node --test scripts/netease-api.test.cjs
-      - name: Run Rust tests
-        run: cargo test --locked --manifest-path src/Cargo.toml --target ${{ matrix.target }} --lib
-      - name: Test embedded runtime extraction and worker
-        run: cargo test --locked --manifest-path src/Cargo.toml --target ${{ matrix.target }} --lib bundled_worker_health_offline -- --ignored
-      - name: Check embedded runtime on runner
-        run: python scripts/package-release.py --check-runtime --target ${{ matrix.target }}
       - name: Package release assets
         run: python scripts/package-release.py --target ${{ matrix.target }} --format ${{ matrix.format }}
+      - name: Verify Apple Silicon app and embedded runtime in the DMG
+        if: runner.os == 'macOS'
+        run: python scripts/check-macos-dmg.py release-assets/*.dmg
+      # Build and verify the ARM64 package before preparing a separate host
+      # runtime. Intel runners cannot execute the ARM64 Rust tests or Node.
+      - name: Prepare native tests on Intel Macs
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        run: |
+          shasum -a 256 release-assets/*.dmg > "$RUNNER_TEMP/arm64.sha256"
+          export NETEASE_RUNTIME_TARGET=x86_64-apple-darwin
+          node scripts/prepare-netease-api.mjs
+          echo "TAURI_ENV_TARGET_TRIPLE=$NETEASE_RUNTIME_TARGET" >> "$GITHUB_ENV"
+          echo "NETEASE_RUNTIME_TARGET=$NETEASE_RUNTIME_TARGET" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_TEST_DEBUG=0" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+      - name: Run Rust tests
+        run: cargo test --locked --manifest-path src/Cargo.toml --target ${{ env.TAURI_ENV_TARGET_TRIPLE }} --lib
+      - name: Test embedded runtime extraction and worker
+        run: cargo test --locked --manifest-path src/Cargo.toml --target ${{ env.TAURI_ENV_TARGET_TRIPLE }} --lib bundled_worker_health_offline -- --ignored
+      - name: Check embedded runtime on runner
+        run: python scripts/package-release.py --check-runtime --target ${{ env.NETEASE_RUNTIME_TARGET }}
+      - name: Check that host tests left the ARM64 DMG unchanged
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        run: shasum -a 256 -c "$RUNNER_TEMP/arm64.sha256"
       - name: Verify Windows installer metadata
         if: runner.os == 'Windows'
         shell: pwsh

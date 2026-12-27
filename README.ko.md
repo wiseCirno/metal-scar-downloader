@@ -193,6 +193,8 @@ npm install --prefix runtime/netease-api --save-exact NeteaseCloudMusicApi@4.34.
 `main`에 커밋하거나 `main` 대상 PR을 열거나 Actions 페이지에서 Build를 수동 실행하면 Windows x64(MSI 및 ZIP), macOS Apple Silicon 및 Linux x64 (AppImage,
 deb, rpm) 설치 패키지가 생성됩니다. 테스트 패키지는 해당 Actions 실행 페이지의 Artifacts에서 다운로드할 수 있습니다.
 
+기본적으로 macOS 26 Intel 러너에서 macOS 버전을 교차 컴파일합니다. DMG를 마운트하여 버전과 앱 및 내장 Node의 ARM64 아키텍처를 확인한 뒤 Intel 호스트에서 테스트합니다. Apple Silicon에서 직접 빌드하고 테스트하려면 Build를 수동으로 실행할 때 `native_macos`를 선택하세요.
+
 정식 배포 시에는 먼저 `package.json`, `src/Cargo.toml` 및 `src/Cargo.lock`에 있는 앱 버전을 일치시킨 다음 해당 태그를 푸시하세요. 예를 들어 현재 버전은 `v0.1.3`
 입니다. 태그는 앱 버전과 일치해야 합니다. 모든 플랫폼의 빌드 및 검사가 통과하면 GitHub Release가 자동으로 생성되고 설치 패키지와 통합 `SHA256SUMS.txt` 체크섬 파일이 업로드됩니다.
 
